@@ -62,7 +62,7 @@ from .const import (
     STREAM_MODE_HIGHEST,
 )
 from .onvif_client import AsyncOnvifClient
-from .prebuffer import HlsSegmentRing
+from .prebuffer import HlsSegmentRing, TsGopPrebuffer
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -237,6 +237,7 @@ class AdaptiveStreamEngine:
         self.auto_quality: bool = bool(config.get(CONF_AUTO_QUALITY, True))
         self.telemetry = QualityTelemetry()
 
+        self.fast_ts_prebuffer: TsGopPrebuffer | None = None
         self.fast_hls_ring: HlsSegmentRing | None = None
         self.high_hls_ring: HlsSegmentRing | None = None
         self.snapshot_urls: list[str] = []
@@ -277,6 +278,8 @@ class AdaptiveStreamEngine:
             self._upgrade_task.cancel()
         if self._high_hls_idle_task and not self._high_hls_idle_task.done():
             self._high_hls_idle_task.cancel()
+        if self.fast_ts_prebuffer:
+            await self.fast_ts_prebuffer.stop()
         if self.fast_hls_ring:
             await self.fast_hls_ring.stop()
         if self.high_hls_ring:
@@ -530,6 +533,7 @@ class AdaptiveStreamEngine:
         if self.fastest_profile:
             need_h264 = yandex_transcode and not self.fastest_profile.is_h264
             need_aac = yandex_aac and self.fastest_profile.has_audio and not self.fastest_profile.is_aac
+            # Single-connection RAM-only MPEG-TS GOP prebuffer feeds both /stream.ts and fast_hls_ring
             self.fast_hls_ring = HlsSegmentRing(
                 name=f"{self.entry_id}_fast",
                 source_url=self.fastest_profile.url,
@@ -543,7 +547,20 @@ class AdaptiveStreamEngine:
                 has_audio=self.fastest_profile.has_audio,
                 inject_silent_audio=yandex_aac and not self.fastest_profile.has_audio,
             )
-            await self.fast_hls_ring.start()
+            self.fast_ts_prebuffer = TsGopPrebuffer(
+                name=f"{self.entry_id}_fast",
+                source_url=self.fastest_profile.url,
+                ffmpeg_path=self.ffmpeg_path,
+                transcode_h264=need_h264,
+                transcode_aac=need_aac,
+                max_height=min(max_h, 720),
+                target_bitrate="900k",
+                has_audio=self.fastest_profile.has_audio,
+                inject_silent_audio=yandex_aac and not self.fastest_profile.has_audio,
+                hls_ring=self.fast_hls_ring,
+                segment_time=1.0,
+            )
+            await self.fast_ts_prebuffer.start()
 
         if high and high is not self.fastest_profile:
             need_h264 = yandex_transcode and (not high.is_h264 or high.height > max_h)

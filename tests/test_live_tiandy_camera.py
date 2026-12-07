@@ -19,7 +19,10 @@ from custom_components.adaptive_cam_bridge.hksv.fmp4 import (  # noqa: E402
     Fmp4Prebuffer,
     Fmp4StreamProducer,
 )
-from custom_components.adaptive_cam_bridge.prebuffer import HlsSegmentRing  # noqa: E402
+from custom_components.adaptive_cam_bridge.prebuffer import (  # noqa: E402
+    HlsSegmentRing,
+    TsGopPrebuffer,
+)
 from custom_components.adaptive_cam_bridge.stream_engine import StreamProber  # noqa: E402
 
 FFMPEG_BIN = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
@@ -53,26 +56,39 @@ class TestLiveTiandyCamera(unittest.TestCase):
 
     def test_live_yandex_hls_and_hksv_fmp4_pipelines(self) -> None:
         async def _run() -> None:
-            # 1. Yandex fast HLS ring from live substream + silent AAC
+            # 1. Single-connection live TS GOP prebuffer + zero-disk HLS from /1/2 + silent AAC
             ring = HlsSegmentRing(
                 name="live_tiandy_fast",
+                source_url=TIANDY_SUB,
+                ffmpeg_path=FFMPEG_BIN,
+                has_audio=False,
+                inject_silent_audio=True,
+                segment_time=1,
+                window_size=3,
+            )
+            ts_buf = TsGopPrebuffer(
+                name="live_tiandy_ts",
                 source_url=TIANDY_SUB,
                 ffmpeg_path=FFMPEG_BIN,
                 transcode_h264=False,
                 transcode_aac=False,
                 has_audio=False,
                 inject_silent_audio=True,
-                segment_time=1,
-                window_size=3,
+                hls_ring=ring,
+                segment_time=1.0,
             )
-            await ring.start()
+            await ts_buf.start()
             try:
-                ok = await ring.wait_ready(timeout=6.0)
-                self.assertTrue(ok, f"Live HLS ring failed: {ring.last_error}")
-                playlist = ring.render_playlist()
-                self.assertIn("#EXT-X-MEDIA-SEQUENCE:", playlist)
+                ok = await ts_buf.wait_ready(timeout=8.0)
+                self.assertTrue(ok, f"Live TS prebuffer failed: {ts_buf._last_error}")
+                sub = ts_buf.subscribe_stream()
+                first_chunk = await asyncio.wait_for(sub.__anext__(), timeout=2.0)
+                self.assertEqual(first_chunk[0], 0x47)
+                hls_ok = await ring.wait_ready(timeout=4.0)
+                self.assertTrue(hls_ok, "Zero-disk HLS ring did not receive segments")
+                self.assertIn("#EXT-X-MEDIA-SEQUENCE:", ring.render_playlist())
             finally:
-                await ring.stop()
+                await ts_buf.stop()
 
             # 2. HKSV fMP4 producer from live main stream (HEVC -> H.264 Main + AAC 16kHz)
             prebuf = Fmp4Prebuffer(max_seconds=4.0)

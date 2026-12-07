@@ -114,6 +114,7 @@ def register_http_views(hass: HomeAssistant) -> None:
     hass.http.register_view(YandexMasterPlaylistView(hass))
     hass.http.register_view(HlsVariantPlaylistView(hass))
     hass.http.register_view(HlsSegmentView(hass))
+    hass.http.register_view(StreamTsView(hass))
     hass.http.register_view(AdaptiveSnapshotView(hass))
     hass.http.register_view(AdaptiveStatusView(hass))
     hass.http.register_view(WebRtcOfferView(hass))
@@ -250,6 +251,43 @@ class HlsSegmentView(_BaseBridgeView):
             content_type="video/mp2t",
             headers={"Cache-Control": "max-age=10"},
         )
+
+
+class StreamTsView(_BaseBridgeView):
+    """Continuous H.264+AAC MPEG-TS endpoint with instant byte-0 GOP keyframe."""
+
+    url = f"{API_BASE_PATH}/{{entry_id}}/stream.ts"
+    name = f"api:{DOMAIN}:stream_ts"
+
+    async def get(self, request: web.Request, entry_id: str) -> web.StreamResponse:
+        if not self._authorized(request, entry_id):
+            return web.Response(status=401, text="Unauthorized")
+        coord = _get_coordinator(self.hass, entry_id)
+        if not coord:
+            return web.Response(status=404, text="Camera entry not found")
+
+        prebuf = coord.engine.fast_ts_prebuffer
+        if prebuf is None:
+            return web.Response(status=503, text="TS prebuffer disabled")
+
+        await prebuf.wait_ready(timeout=2.5)
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "video/mp2t",
+                "Cache-Control": "no-cache, no-store",
+            },
+        )
+        await resp.prepare(request)
+        coord.engine.notify_playback_started()
+        try:
+            async for chunk in prebuf.subscribe_stream():
+                await resp.write(chunk)
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        except Exception as err:
+            _LOGGER.debug("StreamTsView closed for %s: %s", entry_id, err)
+        return resp
 
 
 class AdaptiveSnapshotView(_BaseBridgeView):

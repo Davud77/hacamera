@@ -21,7 +21,10 @@ from custom_components.adaptive_cam_bridge.const import (  # noqa: E402
     STREAM_MODE_FASTEST,
     STREAM_MODE_HIGHEST,
 )
-from custom_components.adaptive_cam_bridge.prebuffer import HlsSegmentRing  # noqa: E402
+from custom_components.adaptive_cam_bridge.prebuffer import (  # noqa: E402
+    HlsSegmentRing,
+    TsGopPrebuffer,
+)
 from custom_components.adaptive_cam_bridge.stream_engine import AdaptiveStreamEngine  # noqa: E402
 from custom_components.adaptive_cam_bridge.yandex_bridge import (  # noqa: E402
     SignedStreamToken,
@@ -148,6 +151,51 @@ class TestAdaptiveEngineAndYandex(unittest.TestCase):
                 self.assertIn("seg_", playlist)
             finally:
                 await ring.stop()
+
+        asyncio.run(_run())
+
+    @unittest.skipUnless(os.path.exists(FFMPEG_BIN), "ffmpeg required for TS GOP prebuffer test")
+    def test_ts_gop_prebuffer_and_zero_disk_hls_slicing(self) -> None:
+        async def _run() -> None:
+            hls_ring = HlsSegmentRing(
+                name="ts_attached",
+                source_url="unused",
+                window_size=4,
+            )
+            ts_buf = TsGopPrebuffer(
+                name="unit_ts",
+                source_url="testsrc2=size=640x360:rate=15",
+                ffmpeg_path=FFMPEG_BIN,
+                transcode_h264=True,
+                transcode_aac=False,
+                has_audio=False,
+                inject_silent_audio=True,
+                hls_ring=hls_ring,
+                segment_time=1.0,
+            )
+            orig_build = ts_buf.build_ffmpeg_command
+
+            def _lavfi_cmd() -> list[str]:
+                cmd = orig_build()
+                idx = cmd.index("-i")
+                cmd.insert(idx, "lavfi")
+                cmd.insert(idx, "-f")
+                return cmd
+
+            ts_buf.build_ffmpeg_command = _lavfi_cmd  # type: ignore[method-assign]
+            await ts_buf.start()
+            try:
+                ready = await ts_buf.wait_ready(timeout=6.0)
+                self.assertTrue(ready, f"TS prebuffer failed: {ts_buf._last_error}")
+                # Verify subscriber immediately receives byte-0 GOP sync (0x47)
+                sub = ts_buf.subscribe_stream()
+                first_chunk = await asyncio.wait_for(sub.__anext__(), timeout=2.0)
+                self.assertEqual(first_chunk[0], 0x47)
+                # Wait briefly for at least 1 HLS slice in RAM
+                await hls_ring.wait_ready(timeout=3.0)
+                self.assertIn("seg_", hls_ring.render_playlist())
+            finally:
+                await ts_buf.stop()
 
         asyncio.run(_run())
 

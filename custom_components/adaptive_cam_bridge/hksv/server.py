@@ -168,6 +168,7 @@ class HksvAccessoryServer:
 
         self._driver: Any = None
         self._accessory: Any = None
+        self._hap_xhm_uri: str | None = None
         self._motion_char: Any = None
         self._recording_active_char: Any = None
         self._night_vision_char: Any = None
@@ -180,6 +181,8 @@ class HksvAccessoryServer:
 
     @property
     def xhm_uri(self) -> str:
+        if self._hap_xhm_uri:
+            return self._hap_xhm_uri
         return generate_xhm_uri(self.config.pin_code, self.config.setup_id, category=17)
 
     @property
@@ -372,7 +375,22 @@ class HksvAccessoryServer:
 
         self._accessory = acc
         self._driver = driver
-        driver.add_accessory(accessory=acc)
+        await asyncio.to_thread(driver.add_accessory, acc)
+
+        # Sync exact setup_id, pincode, and X-HM URI generated/loaded by pyhap
+        if getattr(driver, "state", None):
+            saved_pin = getattr(driver.state, "pincode", None)
+            if isinstance(saved_pin, (bytes, bytearray)):
+                self.config.pin_code = saved_pin.decode("utf-8", errors="ignore")
+            saved_setup_id = getattr(driver.state, "setup_id", None)
+            if isinstance(saved_setup_id, str) and len(saved_setup_id) == 4:
+                self.config.setup_id = saved_setup_id
+        if hasattr(acc, "xhm_uri"):
+            try:
+                self._hap_xhm_uri = str(acc.xhm_uri())
+            except Exception:
+                self._hap_xhm_uri = None
+
         await driver.async_start()
         _LOGGER.info(
             "HKSV HAP server started for %s on port %s (PIN: %s, URI: %s)",

@@ -8,8 +8,11 @@ import logging
 import os
 import tempfile
 import time
+from typing import AsyncIterator
 
 _LOGGER = logging.getLogger(__name__)
+
+TS_PACKET_SIZE = 188
 
 
 @dataclass(slots=True)
@@ -277,3 +280,263 @@ class HlsSegmentRing:
                             self.add_segment(line, pending_dur, data)
                     except OSError:
                         pass
+
+
+class TsGopPrebuffer:
+    """Single-connection in-memory MPEG-TS GOP prebuffer & zero-disk HLS segmenter.
+
+    Maintains one persistent FFmpeg `-f mpegts pipe:1` process:
+    1. Buffers the latest complete GOP (starting at PAT + PMT + keyframe) in RAM so
+       HA `stream` / Yandex gets byte-0 video+audio immediately (<50ms).
+    2. Slices the same TS stream into 1s `HlsSegment` objects in RAM for `HlsSegmentRing`
+       with zero disk I/O and no extra RTSP connections to the camera.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        source_url: str,
+        ffmpeg_path: str = "ffmpeg",
+        transcode_h264: bool = False,
+        transcode_aac: bool = True,
+        max_height: int = 720,
+        target_bitrate: str = "900k",
+        has_audio: bool = False,
+        inject_silent_audio: bool = True,
+        hls_ring: HlsSegmentRing | None = None,
+        segment_time: float = 1.0,
+    ) -> None:
+        self.name = name
+        self.source_url = source_url
+        self.ffmpeg_path = ffmpeg_path
+        self.transcode_h264 = transcode_h264
+        self.transcode_aac = transcode_aac
+        self.max_height = max_height
+        self.target_bitrate = target_bitrate
+        self.has_audio = has_audio
+        self.inject_silent_audio = inject_silent_audio
+        self.hls_ring = hls_ring
+        self.segment_time = max(1.0, segment_time)
+
+        self._proc: asyncio.subprocess.Process | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._running = False
+        self._ready_event = asyncio.Event()
+        self._last_error: str = ""
+
+        self._last_gop: bytes = b""
+        self._current_gop = bytearray()
+        self._seg_buf = bytearray()
+        self._seg_start_ts: float = 0.0
+        self._seg_seq: int = 0
+        self._subscribers: set[asyncio.Queue[bytes | None]] = set()
+
+    @property
+    def is_ready(self) -> bool:
+        return bool(self._last_gop or len(self._current_gop) > TS_PACKET_SIZE * 10)
+
+    def build_ffmpeg_command(self) -> list[str]:
+        cmd = [
+            self.ffmpeg_path,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer+genpts+discardcorrupt",
+            "-flags",
+            "low_delay",
+        ]
+        if self.source_url.lower().startswith("rtsp://"):
+            cmd.extend(["-rtsp_transport", "tcp"])
+        cmd.extend(["-i", self.source_url])
+        if not self.has_audio and self.inject_silent_audio:
+            cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono"])
+
+        if self.transcode_h264:
+            cmd.extend(
+                [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-profile:v",
+                    "main",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-g",
+                    "25",
+                    "-keyint_min",
+                    "25",
+                    "-sc_threshold",
+                    "0",
+                    "-vf",
+                    f"scale=-2:'min({self.max_height},ih)'",
+                    "-b:v",
+                    self.target_bitrate,
+                    "-maxrate",
+                    self.target_bitrate,
+                    "-bufsize",
+                    self.target_bitrate,
+                ]
+            )
+        else:
+            cmd.extend(["-c:v", "copy"])
+
+        if not self.has_audio and self.inject_silent_audio:
+            cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-ar", "16000", "-ac", "1", "-b:a", "32k", "-shortest"])
+        elif not self.has_audio:
+            cmd.append("-an")
+        elif self.transcode_aac:
+            cmd.extend(["-c:a", "aac", "-ar", "16000", "-ac", "1", "-b:a", "48k"])
+        else:
+            cmd.extend(["-c:a", "copy"])
+
+        cmd.extend(["-f", "mpegts", "-mpegts_flags", "resend_headers", "pipe:1"])
+        return cmd
+
+    async def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._run_loop(), name=f"ts_prebuf_{self.name}")
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._proc and self._proc.returncode is None:
+            try:
+                self._proc.terminate()
+                await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+            except Exception:
+                self._proc.kill()
+        if self._task and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        for q in list(self._subscribers):
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+
+    async def wait_ready(self, timeout: float = 3.0) -> bool:
+        if self.is_ready:
+            return True
+        try:
+            await asyncio.wait_for(self._ready_event.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return self.is_ready
+
+    def feed_ts_bytes(self, data: bytes) -> None:
+        """Process aligned 188-byte MPEG-TS packets into GOP prebuffer and HLS segments."""
+        now = time.monotonic()
+        if self._seg_start_ts <= 0.0:
+            self._seg_start_ts = now
+
+        offset = 0
+        total = len(data)
+        while offset + TS_PACKET_SIZE <= total:
+            pkt = data[offset : offset + TS_PACKET_SIZE]
+            if pkt[0] != 0x47:
+                sync_idx = data.find(b"\x47", offset + 1)
+                if sync_idx == -1:
+                    break
+                offset = sync_idx
+                continue
+
+            pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+            pusi = bool(pkt[1] & 0x40)
+            is_pat_start = pid == 0x0000 and pusi
+
+            if is_pat_start and len(self._current_gop) > TS_PACKET_SIZE * 4:
+                self._last_gop = bytes(self._current_gop)
+                self._current_gop.clear()
+                self._ready_event.set()
+
+                if self.hls_ring is not None and now - self._seg_start_ts >= self.segment_time:
+                    seg_dur = min(max(now - self._seg_start_ts, 0.5), 6.0)
+                    self._seg_seq += 1
+                    self.hls_ring.add_segment(
+                        f"seg_{self._seg_seq:05d}.ts",
+                        seg_dur,
+                        bytes(self._seg_buf),
+                    )
+                    self._seg_buf.clear()
+                    self._seg_start_ts = now
+
+            self._current_gop.extend(pkt)
+            if len(self._current_gop) > 4 * 1024 * 1024:
+                # Cap GOP buffer to 4 MB on malformed streams
+                self._last_gop = bytes(self._current_gop)
+                self._current_gop.clear()
+                self._ready_event.set()
+
+            if self.hls_ring is not None:
+                self._seg_buf.extend(pkt)
+            offset += TS_PACKET_SIZE
+
+        for q in list(self._subscribers):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            q.put_nowait(data)
+
+    async def subscribe_stream(self) -> AsyncIterator[bytes]:
+        """Yield cached GOP bytes immediately, followed by live MPEG-TS chunks."""
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
+        self._subscribers.add(q)
+        try:
+            initial = self._last_gop + bytes(self._current_gop)
+            if initial:
+                yield initial
+            while True:
+                chunk = await q.get()
+                if chunk is None:
+                    break
+                yield chunk
+        finally:
+            self._subscribers.discard(q)
+
+    async def _run_loop(self) -> None:
+        while self._running:
+            cmd = self.build_ffmpeg_command()
+            carry = bytearray()
+            try:
+                self._proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                assert self._proc.stdout is not None
+                while self._running:
+                    raw = await self._proc.stdout.read(65536)
+                    if not raw:
+                        break
+                    carry.extend(raw)
+                    aligned_len = (len(carry) // TS_PACKET_SIZE) * TS_PACKET_SIZE
+                    if aligned_len > 0:
+                        chunk = bytes(carry[:aligned_len])
+                        del carry[:aligned_len]
+                        self.feed_ts_bytes(chunk)
+                if self._proc.stderr:
+                    err_bytes = await self._proc.stderr.read()
+                    if err_bytes:
+                        self._last_error = err_bytes.decode("utf-8", errors="replace").strip()
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                self._last_error = str(err)
+                _LOGGER.debug("TS prebuffer %s error: %s", self.name, err)
+            finally:
+                if self._proc and self._proc.returncode is None:
+                    self._proc.kill()
+                    await self._proc.wait()
+
+            if self._running:
+                await asyncio.sleep(2.0)

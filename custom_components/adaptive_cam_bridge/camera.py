@@ -100,18 +100,18 @@ class AdaptiveBridgeCamera(Camera):
         )
 
         # In hls_prebuffer mode (default when Yandex is enabled), serve the RAM-buffered
-        # single-tier H.264 + AAC HLS stream so Yandex starts in <300ms with AAC audio
-        # and zero extra RTSP connections to the camera.
+        # MPEG-TS stream (H.264 + AAC) starting immediately on a cached keyframe so HA's
+        # stream component and Yandex start in <300ms with zero extra camera RTSP connections.
         if (
             source_pref == HA_SOURCE_HLS_PREBUFFER
             and mode in ("auto", "fastest", "balanced")
-            and engine.fast_hls_ring is not None
+            and engine.fast_ts_prebuffer is not None
         ):
-            if await engine.fast_hls_ring.wait_ready(timeout=1.5):
+            if await engine.fast_ts_prebuffer.wait_ready(timeout=2.0):
                 port = getattr(self.hass.http, "server_port", 8123)
                 scheme = "https" if getattr(self.hass.http, "ssl_certificate", None) else "http"
-                url = f"{scheme}://127.0.0.1:{port}{API_BASE_PATH}/{self.coordinator.entry_id}/hls/fast/playlist.m3u8"
-                _LOGGER.debug("stream_source(%s) -> prebuffered HLS %s", self.coordinator.camera_name, url)
+                url = f"{scheme}://127.0.0.1:{port}{API_BASE_PATH}/{self.coordinator.entry_id}/stream.ts"
+                _LOGGER.debug("stream_source(%s) -> prebuffered TS %s", self.coordinator.camera_name, url)
                 return url
 
         # Fallback or direct_rtsp mode: prefer a native H.264 stream for auto/fastest/balanced

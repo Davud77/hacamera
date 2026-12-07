@@ -137,6 +137,7 @@ def install_stubs() -> None:
 
         web = types.ModuleType("aiohttp.web")
         web.Response = _Response
+        web.StreamResponse = _Response
         web.json_response = _json_response
         web.Request = object
 

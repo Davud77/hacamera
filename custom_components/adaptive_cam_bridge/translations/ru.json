@@ -1,0 +1,84 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Adaptive Cam Bridge — Камера и профиль",
+        "description": "Настройте IP-камеру (профиль Tiandy TC-C36XN 2ENB-28 или любую ONVIF/мультипотоковую камеру).",
+        "data": {
+          "camera_name": "Название камеры",
+          "preset": "Профиль камеры",
+          "host": "IP-адрес или хост камеры",
+          "port": "Порт RTSP",
+          "onvif_port": "Порт ONVIF / HTTP",
+          "username": "Логин",
+          "password": "Пароль"
+        }
+      },
+      "streams": {
+        "title": "Потоки и датчик движения",
+        "description": "Укажите ссылки на потоки вручную или оставьте пустыми для автопоиска Tiandy / ONVIF. Поддерживаются RTSP, RTMP, HLS, HTTP, WebRTC, go2rtc, FFmpeg.",
+        "data": {
+          "main_stream_url": "Основной поток (высокое качество, 6MP)",
+          "sub_stream_url": "Дополнительный поток (быстрый старт)",
+          "third_stream_url": "Третий поток (опционально)",
+          "extra_streams": "Дополнительные потоки (через перенос строки или запятую)",
+          "motion_entity_id": "Внешний датчик движения binary_sensor (опционально)",
+          "go2rtc_url": "Адрес API go2rtc"
+        }
+      },
+      "bridges": {
+        "title": "Адаптивное качество, Яндекс и Apple HKSV",
+        "description": "Настройка мгновенного старта, трансляции в Умный дом Яндекса и Apple HomeKit Secure Video.",
+        "data": {
+          "stream_mode": "Режим выбора потока",
+          "auto_quality": "Авто-повышение качества после быстрого старта",
+          "prebuffer_enabled": "Предбуфер в RAM (мгновенное воспроизведение)",
+          "prebuffer_seconds": "Длительность предбуфера (сек)",
+          "yandex_enabled": "Включить HLS-мост для Умного дома Яндекса",
+          "yandex_transcode": "Безопасный режим Яндекса (H.264 + AAC <=1080p)",
+          "yandex_max_height": "Макс. высота видео для Яндекса",
+          "hksv_mode": "Режим Apple Home / HKSV",
+          "hksv_port": "Порт встроенного HKSV-сервера (0 = авто)",
+          "hksv_pass_through": "HKSV Pass-Through без перекодирования (меньше нагрузка на CPU)"
+        }
+      }
+    },
+    "error": {
+      "no_stream_source": "Укажите IP-адрес камеры или хотя бы одну ссылку на поток."
+    },
+    "abort": {
+      "already_configured": "Эта камера уже добавлена."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Настройки Adaptive Cam Bridge",
+        "data": {
+          "stream_mode": "Режим выбора потока",
+          "auto_quality": "Авто-повышение качества после старта",
+          "upgrade_delay_sec": "Задержка перед повышением качества (сек)",
+          "stall_downgrade_sec": "Порог снижения качества при лагах (сек)",
+          "prebuffer_enabled": "Предбуфер в RAM",
+          "prebuffer_seconds": "Длительность предбуфера (сек)",
+          "main_stream_url": "Основной поток (Main)",
+          "sub_stream_url": "Быстрый поток (Sub)",
+          "third_stream_url": "Третий поток (Third)",
+          "extra_streams": "Дополнительные потоки",
+          "motion_entity_id": "Связанный датчик движения",
+          "go2rtc_url": "URL API go2rtc",
+          "yandex_enabled": "Трансляция в Умный дом Яндекса",
+          "yandex_transcode": "Конвертация в H.264 для Яндекса",
+          "yandex_audio_aac": "Конвертация аудио в AAC для Яндекса",
+          "yandex_max_height": "Макс. разрешение по высоте для Яндекса",
+          "hksv_mode": "Режим Apple Home / HKSV",
+          "hksv_prebuffer_sec": "Предзапись HKSV до движения (сек)",
+          "hksv_postroll_sec": "Дозапись HKSV после движения (сек)",
+          "hksv_pass_through": "HKSV Pass-Through (без перекодирования видео)",
+          "ffmpeg_path": "Путь к FFmpeg",
+          "ffprobe_path": "Путь к FFprobe"
+        }
+      }
+    }
+  }
+}

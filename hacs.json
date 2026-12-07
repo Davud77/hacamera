@@ -1,0 +1,6 @@
+{
+  "name": "Adaptive Cam Bridge (Yandex + HKSV)",
+  "render_readme": true,
+  "homeassistant": "2026.12.0",
+  "iot_class": "Local Push"
+}

@@ -1,0 +1,156 @@
+"""Tests for AdaptiveStreamEngine, HLS prebuffer, and Yandex ABR master playlists."""
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import unittest
+
+from tests.ha_stubs import install_stubs
+
+install_stubs()
+
+from custom_components.adaptive_cam_bridge.camera_profiles import StreamProfile  # noqa: E402
+from custom_components.adaptive_cam_bridge.const import (  # noqa: E402
+    CONF_AUTO_QUALITY,
+    CONF_FFMPEG_PATH,
+    CONF_FFPROBE_PATH,
+    CONF_STREAM_MODE,
+    CONF_UPGRADE_DELAY_SEC,
+    STREAM_MODE_AUTO,
+    STREAM_MODE_FASTEST,
+    STREAM_MODE_HIGHEST,
+)
+from custom_components.adaptive_cam_bridge.prebuffer import HlsSegmentRing  # noqa: E402
+from custom_components.adaptive_cam_bridge.stream_engine import AdaptiveStreamEngine  # noqa: E402
+from custom_components.adaptive_cam_bridge.yandex_bridge import (  # noqa: E402
+    SignedStreamToken,
+    render_yandex_master_playlist,
+)
+
+FFMPEG_BIN = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+FFPROBE_BIN = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+
+
+class TestAdaptiveEngineAndYandex(unittest.TestCase):
+    def test_signed_token_roundtrip(self) -> None:
+        signer = SignedStreamToken(secret=b"test_secret_32_bytes_long_enough")
+        tok = signer.sign("cam_entry_1", ttl_seconds=60)
+        self.assertTrue(signer.verify("cam_entry_1", tok))
+        self.assertFalse(signer.verify("other_entry", tok))
+        self.assertFalse(signer.verify("cam_entry_1", "1.invalid"))
+
+    def test_yandex_master_playlist_fast_variant_first(self) -> None:
+        m3u8 = render_yandex_master_playlist(
+            entry_id="tiandy1",
+            fast_res=(704, 576),
+            high_res=(3200, 1800),  # Must clamp to 1920x1080 per Yandex spec
+            has_audio=True,
+            token="abc.def",
+        )
+        lines = m3u8.splitlines()
+        stream_infs = [ln for ln in lines if ln.startswith("#EXT-X-STREAM-INF")]
+        self.assertEqual(len(stream_infs), 2)
+        self.assertIn("RESOLUTION=704x576", stream_infs[0])
+        self.assertIn("RESOLUTION=1920x1080", stream_infs[1])
+        self.assertIn("mp4a.40.2", stream_infs[0])
+        self.assertIn("/hls/fast/playlist.m3u8?token=abc.def", m3u8)
+        self.assertIn("/hls/high/playlist.m3u8?token=abc.def", m3u8)
+
+    def test_tier_assignment_and_adaptive_upgrade_downgrade(self) -> None:
+        async def _run() -> None:
+            engine = AdaptiveStreamEngine(
+                entry_id="test1",
+                config={
+                    CONF_STREAM_MODE: STREAM_MODE_AUTO,
+                    CONF_AUTO_QUALITY: True,
+                    CONF_UPGRADE_DELAY_SEC: 0.05,
+                    CONF_FFMPEG_PATH: FFMPEG_BIN,
+                    CONF_FFPROBE_PATH: FFPROBE_BIN,
+                },
+            )
+            p_fast = StreamProfile(
+                name="sub",
+                url="rtsp://x/1/2",
+                width=704,
+                height=576,
+                fps=25,
+                video_codec="h264",
+                startup_latency_ms=90.0,
+            )
+            p_high = StreamProfile(
+                name="main",
+                url="rtsp://x/1/1",
+                width=3200,
+                height=1800,
+                fps=25,
+                video_codec="hevc",
+                audio_codec="pcm_alaw",
+                has_audio=True,
+                startup_latency_ms=350.0,
+            )
+            engine.profiles = engine._assign_tiers([p_high, p_fast])
+            engine._select_initial_tier()
+
+            # Instant start always chooses fastest first
+            self.assertEqual(engine.get_active_profile().name, "sub")
+            engine.notify_playback_started()
+            self.assertEqual(engine.telemetry.active_tier, "fastest")
+
+            await asyncio.sleep(0.15)
+            # Upgraded to highest
+            self.assertEqual(engine.telemetry.active_tier, "highest")
+            self.assertEqual(engine.get_active_profile().name, "main")
+
+            # Stall forces downgrade back down
+            engine.report_playback_stall(3.0)
+            self.assertEqual(engine.telemetry.active_tier, "fastest")
+
+            # Manual modes override auto
+            engine.set_stream_mode(STREAM_MODE_HIGHEST)
+            self.assertEqual(engine.get_active_profile().name, "main")
+            engine.set_stream_mode(STREAM_MODE_FASTEST)
+            self.assertEqual(engine.get_active_profile().name, "sub")
+
+        asyncio.run(_run())
+
+    @unittest.skipUnless(os.path.exists(FFMPEG_BIN), "ffmpeg required for HLS ring test")
+    def test_hls_segment_ring_synthetic_stream(self) -> None:
+        async def _run() -> None:
+            ring = HlsSegmentRing(
+                name="unit_fast",
+                source_url="testsrc2=size=640x360:rate=15",
+                ffmpeg_path=FFMPEG_BIN,
+                transcode_h264=True,
+                transcode_aac=False,
+                has_audio=False,
+                inject_silent_audio=True,
+                segment_time=1,
+                window_size=4,
+            )
+            # Patch input format to lavfi for synthetic test
+            orig_build = ring.build_ffmpeg_command
+
+            def _lavfi_cmd(playlist_path: str, seg_pattern: str) -> list[str]:
+                cmd = orig_build(playlist_path, seg_pattern)
+                idx = cmd.index("-i")
+                cmd.insert(idx, "lavfi")
+                cmd.insert(idx, "-f")
+                return cmd
+
+            ring.build_ffmpeg_command = _lavfi_cmd  # type: ignore[method-assign]
+            await ring.start()
+            try:
+                ready = await ring.wait_ready(timeout=6.0)
+                self.assertTrue(ready, f"HLS ring failed to become ready: {ring.last_error}")
+                playlist = ring.render_playlist()
+                self.assertIn("#EXTM3U", playlist)
+                self.assertIn("seg_", playlist)
+            finally:
+                await ring.stop()
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

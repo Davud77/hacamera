@@ -1,0 +1,84 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Adaptive Cam Bridge — Camera & Preset",
+        "description": "Configure your IP camera (Tiandy TC-C36XN 2ENB-28 preset or any ONVIF/multi-protocol camera).",
+        "data": {
+          "camera_name": "Camera Name",
+          "preset": "Camera Profile / Preset",
+          "host": "Camera IP / Hostname",
+          "port": "RTSP Port",
+          "onvif_port": "ONVIF / HTTP Port",
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "streams": {
+        "title": "Stream URLs & Motion Sensor",
+        "description": "Optional explicit stream URLs (leave blank for automatic Tiandy / ONVIF discovery). Supports RTSP, RTMP, HLS, HTTP, WebRTC, go2rtc, FFmpeg.",
+        "data": {
+          "main_stream_url": "Main Stream URL (High Quality, e.g. 6MP)",
+          "sub_stream_url": "Sub Stream URL (Fast Start)",
+          "third_stream_url": "Third Stream URL (Optional)",
+          "extra_streams": "Extra Streams (newline or comma separated)",
+          "motion_entity_id": "External Motion Binary Sensor (optional)",
+          "go2rtc_url": "go2rtc API URL"
+        }
+      },
+      "bridges": {
+        "title": "Adaptive Quality, Yandex & Apple HKSV",
+        "description": "Configure instant fast-start streaming, Yandex Smart Home HLS, and Apple HomeKit Secure Video.",
+        "data": {
+          "stream_mode": "Default Stream Mode",
+          "auto_quality": "Auto-switch from fastest to highest quality",
+          "prebuffer_enabled": "Enable RAM Prebuffer (instant playback)",
+          "prebuffer_seconds": "Prebuffer Duration (seconds)",
+          "yandex_enabled": "Enable Yandex Smart Home HLS Bridge",
+          "yandex_transcode": "Yandex Safe Mode (H.264 + AAC <=1080p)",
+          "yandex_max_height": "Yandex Max Video Height",
+          "hksv_mode": "Apple Home / HKSV Mode",
+          "hksv_port": "Built-in HKSV HAP Port (0 = auto)",
+          "hksv_pass_through": "HKSV H.264 Stream Pass-Through (low CPU)"
+        }
+      }
+    },
+    "error": {
+      "no_stream_source": "Provide either a Camera IP/Host or at least one stream URL."
+    },
+    "abort": {
+      "already_configured": "This camera is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Adaptive Cam Bridge Settings",
+        "data": {
+          "stream_mode": "Stream Selection Mode",
+          "auto_quality": "Auto-upgrade quality after fast start",
+          "upgrade_delay_sec": "Auto-upgrade delay (seconds)",
+          "stall_downgrade_sec": "Stall downgrade threshold (seconds)",
+          "prebuffer_enabled": "Enable RAM Prebuffer",
+          "prebuffer_seconds": "Prebuffer Duration (seconds)",
+          "main_stream_url": "Main Stream URL",
+          "sub_stream_url": "Sub Stream URL",
+          "third_stream_url": "Third Stream URL",
+          "extra_streams": "Extra Streams",
+          "motion_entity_id": "Linked Motion Sensor Entity",
+          "go2rtc_url": "go2rtc API URL",
+          "yandex_enabled": "Yandex Smart Home HLS Bridge",
+          "yandex_transcode": "Yandex Safe H.264 Transcode",
+          "yandex_audio_aac": "Yandex AAC Audio Transcode",
+          "yandex_max_height": "Yandex Max Video Height",
+          "hksv_mode": "Apple Home / HKSV Mode",
+          "hksv_prebuffer_sec": "HKSV Motion Pre-Roll (seconds)",
+          "hksv_postroll_sec": "HKSV Motion Post-Roll (seconds)",
+          "hksv_pass_through": "HKSV Video Pass-Through",
+          "ffmpeg_path": "FFmpeg Binary Path",
+          "ffprobe_path": "FFprobe Binary Path"
+        }
+      }
+    }
+  }
+}

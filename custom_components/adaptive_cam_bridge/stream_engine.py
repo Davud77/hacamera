@@ -1,0 +1,666 @@
+"""Multi-stream prober, go2rtc bridge, and instant-start adaptive quality engine."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import hashlib
+import json
+import logging
+import os
+import re
+import time
+from typing import Any
+from urllib.parse import quote, urlparse
+
+import aiohttp
+
+from .camera_profiles import (
+    StreamProfile,
+    build_tiandy_candidates,
+    build_tiandy_snapshot_candidates,
+    detect_protocol,
+    inject_credentials,
+    parse_extra_streams,
+    redact_url,
+)
+from .const import (
+    CONF_AUTO_QUALITY,
+    CONF_EXTRA_STREAMS,
+    CONF_FFMPEG_PATH,
+    CONF_FFPROBE_PATH,
+    CONF_GO2RTC_URL,
+    CONF_HOST,
+    CONF_MAIN_STREAM_URL,
+    CONF_ONVIF_PORT,
+    CONF_PASSWORD,
+    CONF_PORT,
+    CONF_PREBUFFER_ENABLED,
+    CONF_PREBUFFER_SECONDS,
+    CONF_PRESET,
+    CONF_STALL_DOWNGRADE_SEC,
+    CONF_STREAM_MODE,
+    CONF_SUB_STREAM_URL,
+    CONF_THIRD_STREAM_URL,
+    CONF_UPGRADE_DELAY_SEC,
+    CONF_USERNAME,
+    CONF_YANDEX_AUDIO_AAC,
+    CONF_YANDEX_MAX_HEIGHT,
+    CONF_YANDEX_TRANSCODE,
+    DEFAULT_GO2RTC_URL,
+    DEFAULT_ONVIF_PORT,
+    DEFAULT_PREBUFFER_SECONDS,
+    DEFAULT_RTSP_PORT,
+    DEFAULT_STALL_DOWNGRADE_SEC,
+    DEFAULT_UPGRADE_DELAY_SEC,
+    DEFAULT_YANDEX_MAX_HEIGHT,
+    PRESET_ONVIF_AUTO,
+    PRESET_TIANDY_TC_C36XN,
+    STREAM_MODE_AUTO,
+    STREAM_MODE_BALANCED,
+    STREAM_MODE_CUSTOM,
+    STREAM_MODE_FASTEST,
+    STREAM_MODE_HIGHEST,
+)
+from .onvif_client import AsyncOnvifClient
+from .prebuffer import HlsSegmentRing
+
+_LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class QualityTelemetry:
+    """Real-time adaptive streaming telemetry."""
+
+    active_tier: str = "fastest"
+    active_profile_name: str = ""
+    startup_latency_ms: float = 0.0
+    upgrade_count: int = 0
+    downgrade_count: int = 0
+    go2rtc_active: bool = False
+    last_switch_reason: str = "initial"
+
+
+class StreamProber:
+    """Probes video/audio codecs, resolution, FPS, and handshake latency via ffprobe."""
+
+    def __init__(self, ffprobe_path: str = "ffprobe") -> None:
+        self.ffprobe_path = ffprobe_path
+
+    async def probe(self, profile: StreamProfile, timeout_sec: float = 5.0) -> StreamProfile:
+        cmd = [
+            self.ffprobe_path,
+            "-v",
+            "quiet",
+            "-probesize",
+            "500000",
+            "-analyzeduration",
+            "1500000",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+        ]
+        if profile.url.lower().startswith("rtsp://"):
+            cmd.extend(["-rtsp_transport", "tcp"])
+        cmd.append(profile.url)
+
+        t0 = time.monotonic()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            if proc.returncode != 0 or not stdout:
+                profile.is_available = False
+                return profile
+
+            data = json.loads(stdout.decode("utf-8", errors="replace"))
+            streams = data.get("streams", [])
+            fmt = data.get("format", {})
+            profile.is_available = False
+            profile.has_audio = False
+            profile.audio_codec = ""
+            profile.startup_latency_ms = elapsed_ms
+
+            for st in streams:
+                codec_type = st.get("codec_type")
+                if codec_type == "video":
+                    profile.is_available = True
+                    profile.video_codec = str(st.get("codec_name") or profile.video_codec)
+                    profile.width = int(st.get("width") or profile.width or 0)
+                    profile.height = int(st.get("height") or profile.height or 0)
+                    r_fps = str(st.get("avg_frame_rate") or st.get("r_frame_rate") or "0/1")
+                    if "/" in r_fps:
+                        num, den = r_fps.split("/", 1)
+                        if float(den or 1) > 0:
+                            profile.fps = float(num) / float(den)
+                    if st.get("bit_rate"):
+                        profile.bitrate_kbps = int(int(st["bit_rate"]) / 1000)
+                elif codec_type == "audio":
+                    profile.has_audio = True
+                    profile.audio_codec = str(st.get("codec_name") or profile.audio_codec)
+                    if st.get("sample_rate"):
+                        profile.audio_sample_rate = int(st["sample_rate"])
+
+            if not profile.bitrate_kbps and fmt.get("bit_rate"):
+                profile.bitrate_kbps = int(int(fmt["bit_rate"]) / 1000)
+            return profile
+        except Exception as err:
+            _LOGGER.debug("ffprobe failed for %s: %s", redact_url(profile.url), err)
+            profile.is_available = False
+            return profile
+
+
+class Go2RtcBridge:
+    """Optional go2rtc client for sub-200ms WebRTC & single-connection stream multiplexing."""
+
+    def __init__(self, base_url: str, session: aiohttp.ClientSession | None = None) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._session = session
+        self.available = False
+
+    async def check_available(self) -> bool:
+        if not self.base_url or not self._session:
+            self.available = False
+            return False
+        try:
+            async with self._session.get(
+                f"{self.base_url}/api",
+                timeout=aiohttp.ClientTimeout(total=1.5),
+            ) as resp:
+                self.available = resp.status == 200
+        except Exception:
+            self.available = False
+        return self.available
+
+    async def register_stream(self, name: str, sources: list[str]) -> bool:
+        if not self.available or not self._session or not sources:
+            return False
+        try:
+            params = [("name", name)] + [("src", s) for s in sources]
+            async with self._session.put(
+                f"{self.base_url}/api/streams",
+                params=params,
+                timeout=aiohttp.ClientTimeout(total=3.0),
+            ) as resp:
+                return resp.status in (200, 201, 204)
+        except Exception as err:
+            _LOGGER.debug("go2rtc register_stream error: %s", err)
+            return False
+
+    async def exchange_webrtc_offer(self, stream_name: str, offer_sdp: str) -> str | None:
+        if not self.available or not self._session:
+            return None
+        try:
+            url = f"{self.base_url}/api/webrtc?src={quote(stream_name, safe='')}"
+            async with self._session.post(
+                url,
+                data=offer_sdp,
+                headers={"Content-Type": "application/sdp"},
+                timeout=aiohttp.ClientTimeout(total=4.0),
+            ) as resp:
+                if resp.status in (200, 201):
+                    return await resp.text()
+        except Exception as err:
+            _LOGGER.debug("go2rtc WebRTC offer error: %s", err)
+        return None
+
+
+class AdaptiveStreamEngine:
+    """Orchestrates multi-protocol stream discovery, prebuffering, and adaptive switching."""
+
+    def __init__(
+        self,
+        entry_id: str,
+        config: dict[str, Any],
+        session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        self.entry_id = entry_id
+        self.config = dict(config)
+        self.session = session
+
+        self.ffmpeg_path = str(config.get(CONF_FFMPEG_PATH) or "ffmpeg")
+        self.ffprobe_path = str(config.get(CONF_FFPROBE_PATH) or "ffprobe")
+        self.prober = StreamProber(self.ffprobe_path)
+        self.go2rtc = Go2RtcBridge(str(config.get(CONF_GO2RTC_URL) or DEFAULT_GO2RTC_URL), session)
+
+        self.profiles: list[StreamProfile] = []
+        self.fastest_profile: StreamProfile | None = None
+        self.balanced_profile: StreamProfile | None = None
+        self.highest_profile: StreamProfile | None = None
+        self.selected_custom_profile: str = ""
+
+        self.stream_mode: str = str(config.get(CONF_STREAM_MODE) or STREAM_MODE_AUTO)
+        self.auto_quality: bool = bool(config.get(CONF_AUTO_QUALITY, True))
+        self.telemetry = QualityTelemetry()
+
+        self.fast_hls_ring: HlsSegmentRing | None = None
+        self.high_hls_ring: HlsSegmentRing | None = None
+        self.snapshot_urls: list[str] = []
+        self.onvif_client: AsyncOnvifClient | None = None
+        self._last_snapshot: bytes | None = None
+        self._last_snapshot_ts: float = 0.0
+        self._upgrade_task: asyncio.Task[None] | None = None
+
+    async def async_initialize(self) -> None:
+        """Discover streams, probe codecs/latencies, rank tiers, and start prebuffers."""
+        await self.go2rtc.check_available()
+        self.telemetry.go2rtc_active = self.go2rtc.available
+
+        candidates = await self._collect_candidate_profiles()
+        probed = await asyncio.gather(*(self.prober.probe(p) for p in candidates))
+        available = [p for p in probed if p.is_available]
+
+        # If ffprobe is not present or camera is temporarily offline, retain explicit URLs
+        if not available:
+            for p in candidates:
+                if p.url:
+                    p.is_available = True
+                    available.append(p)
+
+        self.profiles = self._assign_tiers(available)
+        self._select_initial_tier()
+
+        if self.go2rtc.available:
+            await self._sync_go2rtc_streams()
+
+        if self.config.get(CONF_PREBUFFER_ENABLED, True):
+            await self._start_hls_prebuffers()
+
+    async def async_shutdown(self) -> None:
+        if self._upgrade_task and not self._upgrade_task.done():
+            self._upgrade_task.cancel()
+        if self.fast_hls_ring:
+            await self.fast_hls_ring.stop()
+        if self.high_hls_ring:
+            await self.high_hls_ring.stop()
+        if self.onvif_client:
+            await self.onvif_client.close()
+
+    async def _collect_candidate_profiles(self) -> list[StreamProfile]:
+        preset = self.config.get(CONF_PRESET, PRESET_TIANDY_TC_C36XN)
+        host = str(self.config.get(CONF_HOST) or "").strip()
+        port = int(self.config.get(CONF_PORT) or DEFAULT_RTSP_PORT)
+        onvif_port = int(self.config.get(CONF_ONVIF_PORT) or DEFAULT_ONVIF_PORT)
+        username = str(self.config.get(CONF_USERNAME) or "")
+        password = str(self.config.get(CONF_PASSWORD) or "")
+
+        profiles: list[StreamProfile] = []
+        seen_urls: set[str] = set()
+
+        def add_profile(prof: StreamProfile) -> None:
+            if prof.url and prof.url not in seen_urls:
+                seen_urls.add(prof.url)
+                profiles.append(prof)
+
+        # 1. Explicit user-supplied URLs take top priority
+        for key, name, tier in (
+            (CONF_SUB_STREAM_URL, "sub_stream", "fastest"),
+            (CONF_THIRD_STREAM_URL, "third_stream", "fastest"),
+            (CONF_MAIN_STREAM_URL, "main_stream", "highest"),
+        ):
+            raw = str(self.config.get(key) or "").strip()
+            if raw:
+                url = inject_credentials(raw, username, password)
+                add_profile(StreamProfile(name=name, url=url, tier=tier, protocol=detect_protocol(url)))
+
+        # 2. Extra multi-protocol streams
+        for extra in parse_extra_streams(self.config.get(CONF_EXTRA_STREAMS), username, password):
+            add_profile(extra)
+
+        # 3. ONVIF Profile S/T auto-discovery
+        if host and preset in (PRESET_TIANDY_TC_C36XN, PRESET_ONVIF_AUTO):
+            self.onvif_client = AsyncOnvifClient(
+                host=host,
+                port=onvif_port,
+                username=username,
+                password=password,
+                session=self.session,
+            )
+            onvif_res = await self.onvif_client.discover_streams()
+            for p in onvif_res.profiles:
+                add_profile(p)
+            if onvif_res.snapshot_url:
+                self.snapshot_urls.append(onvif_res.snapshot_url)
+
+        # 4. Tiandy TC-C36XN 2ENB-28 smart fallback paths if ONVIF didn't yield everything
+        if host and preset == PRESET_TIANDY_TC_C36XN:
+            cand = build_tiandy_candidates(host, port, username, password)
+            if not profiles:
+                for tier_key, urls in cand.items():
+                    for idx, url in enumerate(urls):
+                        add_profile(
+                            StreamProfile(
+                                name=f"tiandy_{tier_key}_{idx + 1}",
+                                url=url,
+                                tier="fastest" if tier_key in ("sub", "third") else "highest",
+                                protocol="rtsp",
+                            )
+                        )
+            self.snapshot_urls.extend(build_tiandy_snapshot_candidates(host, onvif_port, username, password))
+
+        return profiles
+
+    def _assign_tiers(self, available: list[StreamProfile]) -> list[StreamProfile]:
+        """Rank available streams into fastest, balanced, and highest quality tiers."""
+        if not available:
+            self.fastest_profile = self.balanced_profile = self.highest_profile = None
+            return []
+
+        by_speed = sorted(available, key=lambda p: p.speed_score)
+        by_quality = sorted(available, key=lambda p: p.quality_score, reverse=True)
+
+        self.fastest_profile = by_speed[0]
+        self.highest_profile = by_quality[0]
+
+        # Balanced: prefer <=1080p H.264 stream if multiple exist, otherwise middle ranked
+        h264_1080 = [p for p in by_quality if p.is_h264 and (p.height == 0 or p.height <= 1080)]
+        if h264_1080:
+            self.balanced_profile = h264_1080[0]
+        elif len(by_quality) >= 3:
+            self.balanced_profile = by_quality[1]
+        else:
+            self.balanced_profile = self.highest_profile
+
+        self.fastest_profile.tier = "fastest"
+        if self.highest_profile is not self.fastest_profile:
+            self.highest_profile.tier = "highest"
+        if self.balanced_profile not in (self.fastest_profile, self.highest_profile):
+            self.balanced_profile.tier = "balanced"
+
+        return available
+
+    def _select_initial_tier(self) -> None:
+        if self.stream_mode == STREAM_MODE_HIGHEST and self.highest_profile:
+            self.telemetry.active_tier = "highest"
+            self.telemetry.active_profile_name = self.highest_profile.name
+        elif self.stream_mode == STREAM_MODE_BALANCED and self.balanced_profile:
+            self.telemetry.active_tier = "balanced"
+            self.telemetry.active_profile_name = self.balanced_profile.name
+        elif self.stream_mode == STREAM_MODE_CUSTOM and self.selected_custom_profile:
+            self.telemetry.active_tier = "custom"
+            self.telemetry.active_profile_name = self.selected_custom_profile
+        elif self.fastest_profile:
+            self.telemetry.active_tier = "fastest"
+            self.telemetry.active_profile_name = self.fastest_profile.name
+            self.telemetry.startup_latency_ms = self.fastest_profile.startup_latency_ms
+
+    def get_active_profile(self) -> StreamProfile | None:
+        if self.stream_mode == STREAM_MODE_CUSTOM and self.selected_custom_profile:
+            for p in self.profiles:
+                if p.name == self.selected_custom_profile:
+                    return p
+        tier = self.telemetry.active_tier
+        if tier == "highest" and self.highest_profile:
+            return self.highest_profile
+        if tier == "balanced" and self.balanced_profile:
+            return self.balanced_profile
+        if self.fastest_profile:
+            return self.fastest_profile
+        return self.profiles[0] if self.profiles else None
+
+    def get_profile_by_tier(self, tier: str) -> StreamProfile | None:
+        if tier == "highest":
+            return self.highest_profile or self.balanced_profile or self.fastest_profile
+        if tier == "balanced":
+            return self.balanced_profile or self.highest_profile or self.fastest_profile
+        return self.fastest_profile or self.balanced_profile or self.highest_profile
+
+    def set_stream_mode(self, mode: str, reason: str = "user_setting") -> None:
+        self.stream_mode = mode
+        if mode == STREAM_MODE_FASTEST:
+            self.telemetry.active_tier = "fastest"
+        elif mode == STREAM_MODE_BALANCED:
+            self.telemetry.active_tier = "balanced"
+        elif mode == STREAM_MODE_HIGHEST:
+            self.telemetry.active_tier = "highest"
+        elif mode == STREAM_MODE_AUTO:
+            self.telemetry.active_tier = "fastest"
+        elif mode == STREAM_MODE_CUSTOM:
+            self.telemetry.active_tier = "custom"
+
+        prof = self.get_active_profile()
+        if prof:
+            self.telemetry.active_profile_name = prof.name
+        self.telemetry.last_switch_reason = reason
+
+    def set_custom_profile(self, profile_name: str) -> None:
+        self.selected_custom_profile = profile_name
+        self.set_stream_mode(STREAM_MODE_CUSTOM, reason=f"selected_{profile_name}")
+
+    def notify_playback_started(self) -> None:
+        """Start instant-fast, then automatically upgrade quality if auto_quality is on."""
+        if not self.auto_quality or self.stream_mode != STREAM_MODE_AUTO:
+            return
+        self.telemetry.active_tier = "fastest"
+        if self.fastest_profile:
+            self.telemetry.active_profile_name = self.fastest_profile.name
+        self.telemetry.last_switch_reason = "instant_fast_start"
+
+        if self._upgrade_task and not self._upgrade_task.done():
+            self._upgrade_task.cancel()
+        self._upgrade_task = asyncio.create_task(self._auto_upgrade_coro(), name=f"acb_upgrade_{self.entry_id}")
+
+    def report_playback_stall(self, stall_seconds: float) -> None:
+        """Downgrade stream tier if player stalls beyond threshold."""
+        if not self.auto_quality:
+            return
+        threshold = float(self.config.get(CONF_STALL_DOWNGRADE_SEC, DEFAULT_STALL_DOWNGRADE_SEC))
+        if stall_seconds < threshold:
+            return
+        if self.telemetry.active_tier == "highest":
+            if self.balanced_profile and self.balanced_profile is not self.fastest_profile:
+                self.telemetry.active_tier = "balanced"
+            else:
+                self.telemetry.active_tier = "fastest"
+        elif self.telemetry.active_tier == "balanced":
+            self.telemetry.active_tier = "fastest"
+        else:
+            return
+        self.telemetry.downgrade_count += 1
+        prof = self.get_active_profile()
+        if prof:
+            self.telemetry.active_profile_name = prof.name
+        self.telemetry.last_switch_reason = f"stall_{stall_seconds:.1f}s"
+
+    async def _auto_upgrade_coro(self) -> None:
+        delay = float(self.config.get(CONF_UPGRADE_DELAY_SEC, DEFAULT_UPGRADE_DELAY_SEC))
+        await asyncio.sleep(delay)
+        if self.stream_mode != STREAM_MODE_AUTO or not self.auto_quality:
+            return
+        target = self.balanced_profile or self.highest_profile
+        if target and target is not self.fastest_profile:
+            self.telemetry.active_tier = "balanced" if target is self.balanced_profile else "highest"
+            self.telemetry.active_profile_name = target.name
+            self.telemetry.upgrade_count += 1
+            self.telemetry.last_switch_reason = "auto_upgrade_step1"
+
+        if self.highest_profile and self.highest_profile is not target:
+            await asyncio.sleep(delay)
+            if self.stream_mode == STREAM_MODE_AUTO and self.auto_quality:
+                self.telemetry.active_tier = "highest"
+                self.telemetry.active_profile_name = self.highest_profile.name
+                self.telemetry.upgrade_count += 1
+                self.telemetry.last_switch_reason = "auto_upgrade_highest"
+
+    async def _sync_go2rtc_streams(self) -> None:
+        base_name = f"acb_{self.entry_id}"
+        for tier_name, prof in (
+            ("fast", self.fastest_profile),
+            ("balanced", self.balanced_profile),
+            ("high", self.highest_profile),
+        ):
+            if not prof:
+                continue
+            sources = [prof.url]
+            if not prof.is_h264:
+                sources.append(f"ffmpeg:{prof.url}#video=h264#audio=opus")
+            elif prof.has_audio and prof.audio_codec.lower() not in {"opus", "aac"}:
+                sources.append(f"ffmpeg:{prof.url}#audio=opus")
+            await self.go2rtc.register_stream(f"{base_name}_{tier_name}", sources)
+
+        # Register adaptive fallback chain in go2rtc (fastest first, then high)
+        chain: list[str] = []
+        if self.fastest_profile:
+            chain.append(self.fastest_profile.url)
+        if self.highest_profile and self.highest_profile is not self.fastest_profile:
+            chain.append(self.highest_profile.url)
+        if chain:
+            await self.go2rtc.register_stream(f"{base_name}_adaptive", chain)
+
+    async def _start_hls_prebuffers(self) -> None:
+        window = int(self.config.get(CONF_PREBUFFER_SECONDS, DEFAULT_PREBUFFER_SECONDS)) + 1
+        yandex_transcode = bool(self.config.get(CONF_YANDEX_TRANSCODE, True))
+        yandex_aac = bool(self.config.get(CONF_YANDEX_AUDIO_AAC, True))
+        max_h = int(self.config.get(CONF_YANDEX_MAX_HEIGHT, DEFAULT_YANDEX_MAX_HEIGHT))
+
+        high = self.highest_profile or self.balanced_profile
+        any_audio = bool(
+            (self.fastest_profile and self.fastest_profile.has_audio)
+            or (high and high.has_audio)
+        )
+
+        if self.fastest_profile:
+            need_h264 = yandex_transcode and not self.fastest_profile.is_h264
+            need_aac = yandex_aac and self.fastest_profile.has_audio and not self.fastest_profile.is_aac
+            self.fast_hls_ring = HlsSegmentRing(
+                name=f"{self.entry_id}_fast",
+                source_url=self.fastest_profile.url,
+                ffmpeg_path=self.ffmpeg_path,
+                transcode_h264=need_h264,
+                transcode_aac=need_aac,
+                max_height=min(max_h, 720),
+                target_bitrate="900k",
+                segment_time=1,
+                window_size=window,
+                has_audio=self.fastest_profile.has_audio,
+                inject_silent_audio=any_audio and not self.fastest_profile.has_audio,
+            )
+            await self.fast_hls_ring.start()
+
+        if high and high is not self.fastest_profile:
+            need_h264 = yandex_transcode and (not high.is_h264 or high.height > max_h)
+            need_aac = yandex_aac and high.has_audio and not high.is_aac
+            self.high_hls_ring = HlsSegmentRing(
+                name=f"{self.entry_id}_high",
+                source_url=high.url,
+                ffmpeg_path=self.ffmpeg_path,
+                transcode_h264=need_h264,
+                transcode_aac=need_aac,
+                max_height=max_h,
+                target_bitrate="2800k",
+                segment_time=1,
+                window_size=window,
+                has_audio=high.has_audio,
+                inject_silent_audio=any_audio and not high.has_audio,
+            )
+            await self.high_hls_ring.start()
+
+    async def _fetch_http_with_auth(self, url: str) -> bytes | None:
+        """Fetch an HTTP snapshot URL supporting both Basic and Digest authentication."""
+        if not self.session:
+            return None
+        parsed = urlparse(url)
+        username = parsed.username or str(self.config.get(CONF_USERNAME) or "")
+        password = parsed.password or str(self.config.get(CONF_PASSWORD) or "")
+        clean_host = parsed.hostname or ""
+        if parsed.port:
+            clean_host = f"{clean_host}:{parsed.port}"
+        clean_url = parsed._replace(netloc=clean_host).geturl()
+
+        async with self.session.get(clean_url, timeout=aiohttp.ClientTimeout(total=2.5)) as resp:
+            if resp.status == 200:
+                return await resp.read()
+            if resp.status != 401 or not username:
+                return None
+            www_auth = resp.headers.get("WWW-Authenticate", "")
+
+        if www_auth.lower().startswith("digest"):
+            params = dict(re.findall(r'(\w+)="([^"]*)"', www_auth))
+            realm = params.get("realm", "")
+            nonce = params.get("nonce", "")
+            qop = params.get("qop", "")
+            uri = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+            cnonce = os.urandom(8).hex()
+            nc = "00000001"
+            ha1 = hashlib.md5(f"{username}:{realm}:{password}".encode()).hexdigest()
+            ha2 = hashlib.md5(f"GET:{uri}".encode()).hexdigest()
+            if qop:
+                qop_val = "auth" if "auth" in qop else qop.split(",")[0].strip()
+                resp_hash = hashlib.md5(f"{ha1}:{nonce}:{nc}:{cnonce}:{qop_val}:{ha2}".encode()).hexdigest()
+                auth_hdr = (
+                    f'Digest username="{username}", realm="{realm}", nonce="{nonce}", '
+                    f'uri="{uri}", qop={qop_val}, nc={nc}, cnonce="{cnonce}", response="{resp_hash}"'
+                )
+            else:
+                resp_hash = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode()).hexdigest()
+                auth_hdr = (
+                    f'Digest username="{username}", realm="{realm}", nonce="{nonce}", '
+                    f'uri="{uri}", response="{resp_hash}"'
+                )
+            async with self.session.get(
+                clean_url,
+                headers={"Authorization": auth_hdr},
+                timeout=aiohttp.ClientTimeout(total=2.5),
+            ) as resp2:
+                if resp2.status == 200:
+                    return await resp2.read()
+        else:
+            auth = aiohttp.BasicAuth(username, password)
+            async with self.session.get(
+                clean_url,
+                auth=auth,
+                timeout=aiohttp.ClientTimeout(total=2.5),
+            ) as resp2:
+                if resp2.status == 200:
+                    return await resp2.read()
+        return None
+
+    async def async_get_snapshot(self) -> bytes | None:
+        """Fetch JPEG snapshot rapidly (cached <=1s, HTTP Digest/Basic CGI, or FFmpeg frame)."""
+        now = time.monotonic()
+        if self._last_snapshot and now - self._last_snapshot_ts < 1.0:
+            return self._last_snapshot
+
+        if self.session:
+            for url in self.snapshot_urls:
+                try:
+                    data = await self._fetch_http_with_auth(url)
+                    if data and data[:2] == b"\xff\xd8":
+                        self._last_snapshot = data
+                        self._last_snapshot_ts = now
+                        return data
+                except Exception:
+                    continue
+
+        # Fallback: extract single JPEG frame via FFmpeg from fastest stream
+        prof = self.fastest_profile or self.get_active_profile()
+        if not prof:
+            return self._last_snapshot
+
+        cmd = [
+            self.ffmpeg_path,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+        ]
+        if prof.url.lower().startswith("rtsp://"):
+            cmd.extend(["-rtsp_transport", "tcp"])
+        cmd.extend(["-i", prof.url, "-vframes", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
+            if stdout and stdout[:2] == b"\xff\xd8":
+                self._last_snapshot = stdout
+                self._last_snapshot_ts = now
+                return stdout
+        except Exception as err:
+            _LOGGER.debug("FFmpeg snapshot fallback failed: %s", err)
+        return self._last_snapshot

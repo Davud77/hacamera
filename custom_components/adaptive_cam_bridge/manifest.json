@@ -1,0 +1,18 @@
+{
+  "domain": "adaptive_cam_bridge",
+  "name": "Adaptive Cam Bridge (Yandex + HKSV)",
+  "codeowners": ["@Davud77"],
+  "config_flow": true,
+  "dependencies": ["http", "stream"],
+  "after_dependencies": ["go2rtc", "ffmpeg", "yandex_smart_home", "homekit"],
+  "documentation": "https://github.com/Davud77/hacamera",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/Davud77/hacamera/issues",
+  "requirements": [
+    "HAP-python>=4.9.0",
+    "aiohttp>=3.9.0",
+    "cryptography>=41.0.0",
+    "qrcode>=7.4.2"
+  ],
+  "version": "1.0.0"
+}

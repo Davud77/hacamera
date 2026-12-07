@@ -1,0 +1,44 @@
+refresh_streams:
+  name: Refresh Camera Streams
+  description: Re-probe ONVIF and RTSP/RTMP/HLS streams and update latency rankings.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      description: Optional entry ID; updates all cameras if omitted.
+      example: "01JABCDEF..."
+      selector:
+        text:
+
+switch_tier:
+  name: Switch Stream Quality Tier
+  description: Switch between auto (instant start + upgrade), fastest, balanced, highest, or custom.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      selector:
+        text:
+    stream_mode:
+      name: Stream Mode
+      required: true
+      selector:
+        select:
+          options:
+            - auto
+            - fastest
+            - balanced
+            - highest
+            - custom
+
+trigger_motion:
+  name: Trigger Motion / HKSV Recording
+  description: Manually set motion state to test HomeKit Secure Video recording and notifications.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      selector:
+        text:
+    active:
+      name: Motion Active
+      default: true
+      selector:
+        boolean:

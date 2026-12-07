@@ -83,9 +83,25 @@ class AdaptiveBridgeCamera(Camera):
         return await self.coordinator.engine.async_get_snapshot()
 
     async def stream_source(self) -> str | None:
-        """Return instant-start adaptive HLS URL when prebuffered, else active RTSP/stream URL."""
+        """Return an H.264 RTSP/stream URL for native HA go2rtc WebRTC & stream, or explicit tier."""
         engine = self.coordinator.engine
         engine.notify_playback_started()
+
+        mode = engine.stream_mode
+        prof = engine.get_active_profile()
+
+        # For auto/fastest/balanced, prefer a native H.264 stream so HA's built-in
+        # go2rtc WebRTC and Yandex HLS work reliably without HEVC browser failures.
+        if mode in ("auto", "fastest", "balanced"):
+            if prof and prof.is_h264:
+                return prof.url
+            if engine.balanced_profile and engine.balanced_profile.is_h264:
+                return engine.balanced_profile.url
+            if engine.fastest_profile and engine.fastest_profile.is_h264:
+                return engine.fastest_profile.url
+
+        if prof:
+            return prof.url
 
         if (
             self.coordinator.yandex_enabled
@@ -96,33 +112,4 @@ class AdaptiveBridgeCamera(Camera):
             scheme = "https" if getattr(self.hass.http, "ssl_certificate", None) else "http"
             return f"{scheme}://127.0.0.1:{port}{API_BASE_PATH}/{self.coordinator.entry_id}/yandex/master.m3u8"
 
-        prof = engine.get_active_profile()
-        return prof.url if prof else None
-
-    async def async_handle_async_webrtc_offer(
-        self, offer_sdp: str, session_id: str, send_message: Any
-    ) -> None:
-        """Handle HA 2026.x native WebRTC offer via go2rtc starting on the fastest tier."""
-        engine = self.coordinator.engine
-        if engine.go2rtc.available:
-            engine.notify_playback_started()
-            stream_name = f"acb_{self.coordinator.entry_id}_fast"
-            answer = await engine.go2rtc.exchange_webrtc_offer(stream_name, offer_sdp)
-            if answer:
-                try:
-                    from homeassistant.components.camera import WebRTCAnswer  # type: ignore
-
-                    send_message(WebRTCAnswer(answer))
-                    return
-                except Exception:
-                    pass
-
-        try:
-            await super().async_handle_async_webrtc_offer(offer_sdp, session_id, send_message)
-        except NotImplementedError:
-            try:
-                from homeassistant.components.camera import WebRTCError  # type: ignore
-
-                send_message(WebRTCError("webrtc_unavailable", "WebRTC provider unavailable"))
-            except Exception:
-                pass
+        return None

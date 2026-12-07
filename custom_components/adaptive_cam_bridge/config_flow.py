@@ -120,7 +120,10 @@ class AdaptiveCamBridgeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_bridges(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         if user_input is not None:
-            self._data.update(user_input)
+            cleaned = dict(user_input)
+            if CONF_YANDEX_MAX_HEIGHT in cleaned:
+                cleaned[CONF_YANDEX_MAX_HEIGHT] = int(cleaned[CONF_YANDEX_MAX_HEIGHT])
+            self._data.update(cleaned)
             unique_id = (
                 f"{self._data.get(CONF_HOST, '')}_{self._data.get(CONF_CAMERA_NAME, '')}"
                 .lower()
@@ -143,9 +146,9 @@ class AdaptiveCamBridgeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ),
                 vol.Required(CONF_YANDEX_ENABLED, default=True): bool,
                 vol.Required(CONF_YANDEX_TRANSCODE, default=True): bool,
-                vol.Optional(CONF_YANDEX_MAX_HEIGHT, default=DEFAULT_YANDEX_MAX_HEIGHT): vol.In(
-                    [720, 1080]
-                ),
+                vol.Optional(
+                    CONF_YANDEX_MAX_HEIGHT, default=str(DEFAULT_YANDEX_MAX_HEIGHT)
+                ): vol.In({"720": "720p (HD)", "1080": "1080p (Full HD)"}),
                 vol.Required(CONF_HKSV_MODE, default=HKSV_MODE_BOTH): vol.In(HKSV_MODES),
                 vol.Optional(CONF_HKSV_PORT, default=0): vol.Coerce(int),
                 vol.Optional(CONF_HKSV_PASS_THROUGH, default=False): bool,
@@ -170,7 +173,10 @@ class AdaptiveCamBridgeOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            cleaned = dict(user_input)
+            if CONF_YANDEX_MAX_HEIGHT in cleaned:
+                cleaned[CONF_YANDEX_MAX_HEIGHT] = int(cleaned[CONF_YANDEX_MAX_HEIGHT])
+            return self.async_create_entry(title="", data=cleaned)
 
         cur = {**self.config_entry.data, **self.config_entry.options}
         schema = vol.Schema(
@@ -225,8 +231,8 @@ class AdaptiveCamBridgeOptionsFlow(config_entries.OptionsFlow):
                 ): bool,
                 vol.Optional(
                     CONF_YANDEX_MAX_HEIGHT,
-                    default=cur.get(CONF_YANDEX_MAX_HEIGHT, DEFAULT_YANDEX_MAX_HEIGHT),
-                ): vol.In([720, 1080]),
+                    default=str(cur.get(CONF_YANDEX_MAX_HEIGHT, DEFAULT_YANDEX_MAX_HEIGHT)),
+                ): vol.In({"720": "720p (HD)", "1080": "1080p (Full HD)"}),
                 vol.Required(
                     CONF_HKSV_MODE, default=cur.get(CONF_HKSV_MODE, HKSV_MODE_BOTH)
                 ): vol.In(HKSV_MODES),

@@ -152,6 +152,8 @@ class YandexMasterPlaylistView(_BaseBridgeView):
         high = coord.engine.highest_profile or coord.engine.balanced_profile
         if coord.engine.fast_hls_ring:
             await coord.engine.fast_hls_ring.wait_ready(timeout=2.0)
+        if coord.engine.high_hls_ring:
+            await coord.engine.ensure_high_hls_started()
 
         fast_res = (
             (fast.width or 1280, fast.height or 720)
@@ -191,7 +193,11 @@ class HlsVariantPlaylistView(_BaseBridgeView):
         if not coord:
             return web.Response(status=404, text="Camera entry not found")
 
-        ring = coord.engine.high_hls_ring if tier == "high" else coord.engine.fast_hls_ring
+        if tier == "high" and coord.engine.high_hls_ring is not None:
+            await coord.engine.ensure_high_hls_started()
+            ring = coord.engine.high_hls_ring
+        else:
+            ring = coord.engine.fast_hls_ring
         if ring is None:
             ring = coord.engine.fast_hls_ring
         if ring is None:
@@ -227,7 +233,11 @@ class HlsSegmentView(_BaseBridgeView):
         if not coord:
             return web.Response(status=404, text="Camera entry not found")
 
-        ring = coord.engine.high_hls_ring if tier == "high" else coord.engine.fast_hls_ring
+        if tier == "high" and coord.engine.high_hls_ring is not None:
+            await coord.engine.ensure_high_hls_started()
+            ring = coord.engine.high_hls_ring
+        else:
+            ring = coord.engine.fast_hls_ring
         if ring is None:
             return web.Response(status=404, text="Ring not active")
 

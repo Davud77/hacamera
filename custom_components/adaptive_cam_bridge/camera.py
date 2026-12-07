@@ -11,7 +11,13 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import API_BASE_PATH, DOMAIN, SIGNAL_STREAM_UPDATED
+from .const import (
+    API_BASE_PATH,
+    CONF_HA_STREAM_SOURCE,
+    DOMAIN,
+    HA_SOURCE_HLS_PREBUFFER,
+    SIGNAL_STREAM_UPDATED,
+)
 from .coordinator import AdaptiveCamCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -83,15 +89,32 @@ class AdaptiveBridgeCamera(Camera):
         return await self.coordinator.engine.async_get_snapshot()
 
     async def stream_source(self) -> str | None:
-        """Return an H.264 RTSP/stream URL for native HA go2rtc WebRTC & stream, or explicit tier."""
+        """Return prebuffered H.264+AAC HLS (for instant Yandex/HA playback) or direct RTSP."""
         engine = self.coordinator.engine
         engine.notify_playback_started()
 
         mode = engine.stream_mode
         prof = engine.get_active_profile()
+        source_pref = str(
+            self.coordinator.config.get(CONF_HA_STREAM_SOURCE) or HA_SOURCE_HLS_PREBUFFER
+        )
 
-        # For auto/fastest/balanced, prefer a native H.264 stream so HA's built-in
-        # go2rtc WebRTC and Yandex HLS work reliably without HEVC browser failures.
+        # In hls_prebuffer mode (default when Yandex is enabled), serve the RAM-buffered
+        # single-tier H.264 + AAC HLS stream so Yandex starts in <300ms with AAC audio
+        # and zero extra RTSP connections to the camera.
+        if (
+            source_pref == HA_SOURCE_HLS_PREBUFFER
+            and mode in ("auto", "fastest", "balanced")
+            and engine.fast_hls_ring is not None
+        ):
+            if await engine.fast_hls_ring.wait_ready(timeout=1.5):
+                port = getattr(self.hass.http, "server_port", 8123)
+                scheme = "https" if getattr(self.hass.http, "ssl_certificate", None) else "http"
+                url = f"{scheme}://127.0.0.1:{port}{API_BASE_PATH}/{self.coordinator.entry_id}/hls/fast/playlist.m3u8"
+                _LOGGER.debug("stream_source(%s) -> prebuffered HLS %s", self.coordinator.camera_name, url)
+                return url
+
+        # Fallback or direct_rtsp mode: prefer a native H.264 stream for auto/fastest/balanced
         if mode in ("auto", "fastest", "balanced"):
             if prof and prof.is_h264:
                 return prof.url
@@ -102,14 +125,5 @@ class AdaptiveBridgeCamera(Camera):
 
         if prof:
             return prof.url
-
-        if (
-            self.coordinator.yandex_enabled
-            and engine.fast_hls_ring is not None
-            and engine.fast_hls_ring.is_ready
-        ):
-            port = getattr(self.hass.http, "server_port", 8123)
-            scheme = "https" if getattr(self.hass.http, "ssl_certificate", None) else "http"
-            return f"{scheme}://127.0.0.1:{port}{API_BASE_PATH}/{self.coordinator.entry_id}/yandex/master.m3u8"
 
         return None

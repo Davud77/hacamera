@@ -3,7 +3,7 @@
   "name": "Adaptive Cam Bridge (Yandex + HKSV)",
   "codeowners": ["@Davud77"],
   "config_flow": true,
-  "dependencies": ["http", "stream"],
+  "dependencies": ["http", "stream", "zeroconf"],
   "after_dependencies": ["go2rtc", "ffmpeg", "yandex_smart_home", "homekit"],
   "documentation": "https://github.com/Davud77/hacamera",
   "iot_class": "local_push",
@@ -14,5 +14,5 @@
     "cryptography>=41.0.0",
     "qrcode>=7.4.2"
   ],
-  "version": "1.0.2"
+  "version": "1.0.3"
 }

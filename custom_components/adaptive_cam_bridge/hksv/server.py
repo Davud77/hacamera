@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from dataclasses import dataclass
+import hashlib
 import io
 import logging
 import os
@@ -40,10 +41,19 @@ class HksvConfig:
     port: int = 0
     pin_code: str = ""
     setup_id: str = ""
+    mac: str = ""
     prebuffer_sec: float = 4.0
     postroll_sec: float = 10.0
     pass_through: bool = False
     ffmpeg_path: str = "ffmpeg"
+
+
+def deterministic_hap_mac(seed: str) -> str:
+    """Generate a locally-administered unicast MAC address from an entry ID."""
+    digest = hashlib.sha256(seed.encode("utf-8")).digest()
+    b0 = (digest[0] & 0xFC) | 0x02
+    octets = [b0, digest[1], digest[2], digest[3], digest[4], digest[5]]
+    return ":".join(f"{b:02X}" for b in octets)
 
 
 def _detect_local_ip() -> str:
@@ -139,11 +149,13 @@ class HksvAccessoryServer:
         get_fast_stream_url: Callable[[], str],
         get_record_stream_url: Callable[[], str],
         get_snapshot_bytes: Callable[[], Any],
+        get_zeroconf_instance: Callable[[], Any] | None = None,
     ) -> None:
         self.config = config
         self._get_fast_stream_url = get_fast_stream_url
         self._get_record_stream_url = get_record_stream_url
         self._get_snapshot_bytes = get_snapshot_bytes
+        self._get_zeroconf_instance = get_zeroconf_instance
 
         if not self.config.pin_code:
             self.config.pin_code = generate_pincode()
@@ -270,23 +282,35 @@ class HksvAccessoryServer:
             os.makedirs, os.path.dirname(self.config.persist_path), exist_ok=True
         )
         hap_port = self.config.port or _find_free_hap_port(51827)
+        lan_ip = _detect_local_ip()
+        async_zc = None
+        if self._get_zeroconf_instance is not None:
+            try:
+                async_zc = await self._get_zeroconf_instance()
+            except Exception as err:
+                _LOGGER.debug("Could not acquire shared HA Zeroconf: %s", err)
+
         # Pre-load HAP characteristics/services JSON and AccessoryDriver off the event loop
         loader = await asyncio.to_thread(Loader)
-        driver = await asyncio.to_thread(
-            AccessoryDriver,
-            port=hap_port,
-            persist_file=self.config.persist_path,
-            pincode=self.config.pin_code.encode("utf-8"),
-            loader=loader,
-            loop=loop,
-        )
+        driver_kwargs: dict[str, Any] = {
+            "port": hap_port,
+            "persist_file": self.config.persist_path,
+            "pincode": self.config.pin_code.encode("utf-8"),
+            "loader": loader,
+            "loop": loop,
+            "advertised_address": lan_ip if lan_ip != "0.0.0.0" else None,
+            "mac": self.config.mac or deterministic_hap_mac(self.config.persist_path),
+        }
+        if async_zc is not None:
+            driver_kwargs["async_zeroconf_instance"] = async_zc
+
+        driver = await asyncio.to_thread(AccessoryDriver, **driver_kwargs)
         if getattr(driver, "state", None) and getattr(driver.state, "pincode", None):
             saved_pin = driver.state.pincode
             if isinstance(saved_pin, (bytes, bytearray)):
                 self.config.pin_code = saved_pin.decode("utf-8", errors="ignore")
 
         fast_url = self._get_fast_stream_url()
-        lan_ip = _detect_local_ip()
         camera_options = {
             "video": {
                 "codec": {

@@ -244,6 +244,8 @@ class AdaptiveStreamEngine:
         self._last_snapshot: bytes | None = None
         self._last_snapshot_ts: float = 0.0
         self._upgrade_task: asyncio.Task[None] | None = None
+        self._high_hls_last_used: float = 0.0
+        self._high_hls_idle_task: asyncio.Task[None] | None = None
 
     async def async_initialize(self) -> None:
         """Discover streams, probe codecs/latencies, rank tiers, and start prebuffers."""
@@ -273,6 +275,8 @@ class AdaptiveStreamEngine:
     async def async_shutdown(self) -> None:
         if self._upgrade_task and not self._upgrade_task.done():
             self._upgrade_task.cancel()
+        if self._high_hls_idle_task and not self._high_hls_idle_task.done():
+            self._high_hls_idle_task.cancel()
         if self.fast_hls_ring:
             await self.fast_hls_ring.stop()
         if self.high_hls_ring:
@@ -537,13 +541,15 @@ class AdaptiveStreamEngine:
                 segment_time=1,
                 window_size=window,
                 has_audio=self.fastest_profile.has_audio,
-                inject_silent_audio=any_audio and not self.fastest_profile.has_audio,
+                inject_silent_audio=yandex_aac and not self.fastest_profile.has_audio,
             )
             await self.fast_hls_ring.start()
 
         if high and high is not self.fastest_profile:
             need_h264 = yandex_transcode and (not high.is_h264 or high.height > max_h)
             need_aac = yandex_aac and high.has_audio and not high.is_aac
+            # Configured lazily: started only when high-tier ABR HLS is actively requested
+            # so the camera RTSP server is not overloaded by idle transcode connections.
             self.high_hls_ring = HlsSegmentRing(
                 name=f"{self.entry_id}_high",
                 source_url=high.url,
@@ -555,9 +561,31 @@ class AdaptiveStreamEngine:
                 segment_time=1,
                 window_size=window,
                 has_audio=high.has_audio,
-                inject_silent_audio=any_audio and not high.has_audio,
+                inject_silent_audio=yandex_aac and not high.has_audio,
             )
+
+    async def ensure_high_hls_started(self, idle_timeout_sec: float = 45.0) -> None:
+        """Start high-quality HLS ring on demand and stop it when idle."""
+        if not self.high_hls_ring:
+            return
+        self._high_hls_last_used = time.monotonic()
+        if not self.high_hls_ring._running:
             await self.high_hls_ring.start()
+        if self._high_hls_idle_task is None or self._high_hls_idle_task.done():
+            self._high_hls_idle_task = asyncio.create_task(
+                self._high_hls_idle_watchdog(idle_timeout_sec),
+                name=f"acb_high_hls_idle_{self.entry_id}",
+            )
+
+    async def _high_hls_idle_watchdog(self, idle_timeout_sec: float) -> None:
+        try:
+            while self.high_hls_ring and self.high_hls_ring._running:
+                await asyncio.sleep(10.0)
+                if time.monotonic() - self._high_hls_last_used >= idle_timeout_sec:
+                    await self.high_hls_ring.stop()
+                    return
+        except asyncio.CancelledError:
+            raise
 
     async def _fetch_http_with_auth(self, url: str) -> bytes | None:
         """Fetch an HTTP snapshot URL supporting both Basic and Digest authentication."""

@@ -15,6 +15,7 @@ from .const import (
     CONF_FFMPEG_PATH,
     CONF_FFPROBE_PATH,
     CONF_GO2RTC_URL,
+    CONF_HA_STREAM_SOURCE,
     CONF_HKSV_MODE,
     CONF_HKSV_PASS_THROUGH,
     CONF_HKSV_PORT,
@@ -48,6 +49,8 @@ from .const import (
     DEFAULT_UPGRADE_DELAY_SEC,
     DEFAULT_YANDEX_MAX_HEIGHT,
     DOMAIN,
+    HA_SOURCE_DIRECT_RTSP,
+    HA_SOURCE_HLS_PREBUFFER,
     HKSV_MODES,
     HKSV_MODE_BOTH,
     PRESET_HA_CAMERA,
@@ -233,6 +236,15 @@ class AdaptiveCamBridgeOptionsFlow(config_entries.OptionsFlow):
                     CONF_YANDEX_MAX_HEIGHT,
                     default=str(cur.get(CONF_YANDEX_MAX_HEIGHT, DEFAULT_YANDEX_MAX_HEIGHT)),
                 ): vol.In({"720": "720p (HD)", "1080": "1080p (Full HD)"}),
+                vol.Required(
+                    CONF_HA_STREAM_SOURCE,
+                    default=cur.get(CONF_HA_STREAM_SOURCE, HA_SOURCE_HLS_PREBUFFER),
+                ): vol.In(
+                    {
+                        HA_SOURCE_HLS_PREBUFFER: "Prebuffered H.264+AAC HLS (Best for Yandex)",
+                        HA_SOURCE_DIRECT_RTSP: "Direct RTSP (Native HA go2rtc WebRTC)",
+                    }
+                ),
                 vol.Required(
                     CONF_HKSV_MODE, default=cur.get(CONF_HKSV_MODE, HKSV_MODE_BOTH)
                 ): vol.In(HKSV_MODES),

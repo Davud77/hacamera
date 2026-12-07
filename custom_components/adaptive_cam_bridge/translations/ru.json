@@ -71,6 +71,7 @@
           "yandex_transcode": "Конвертация в H.264 для Яндекса",
           "yandex_audio_aac": "Конвертация аудио в AAC для Яндекса",
           "yandex_max_height": "Макс. разрешение по высоте для Яндекса",
+          "ha_stream_source": "Источник потока для HA и Яндекса",
           "hksv_mode": "Режим Apple Home / HKSV",
           "hksv_prebuffer_sec": "Предзапись HKSV до движения (сек)",
           "hksv_postroll_sec": "Дозапись HKSV после движения (сек)",

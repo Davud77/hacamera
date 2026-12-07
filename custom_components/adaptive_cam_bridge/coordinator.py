@@ -111,10 +111,16 @@ class AdaptiveCamCoordinator:
             get_fast_stream_url=self._get_hksv_fast_url,
             get_record_stream_url=self._get_hksv_record_url,
             get_snapshot_bytes=self.engine.async_get_snapshot,
+            get_zeroconf_instance=self._async_get_zeroconf,
         )
         await self.hksv_server.start()
         self._publish_pairing_notification()
         async_dispatcher_send(self.hass, f"{SIGNAL_HKSV_STATE_UPDATED}_{self.entry_id}")
+
+    async def _async_get_zeroconf(self) -> Any:
+        from homeassistant.components import zeroconf  # type: ignore
+
+        return await zeroconf.async_get_async_instance(self.hass)
 
     def _get_hksv_fast_url(self) -> str:
         prof = self.engine.fastest_profile or self.engine.get_active_profile()

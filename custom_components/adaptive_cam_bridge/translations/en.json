@@ -71,6 +71,7 @@
           "yandex_transcode": "Yandex Safe H.264 Transcode",
           "yandex_audio_aac": "Yandex AAC Audio Transcode",
           "yandex_max_height": "Yandex Max Video Height",
+          "ha_stream_source": "HA / Yandex Stream Output Mode",
           "hksv_mode": "Apple Home / HKSV Mode",
           "hksv_prebuffer_sec": "HKSV Motion Pre-Roll (seconds)",
           "hksv_postroll_sec": "HKSV Motion Post-Roll (seconds)",

@@ -41,6 +41,11 @@ CONF_YANDEX_ENABLED = "yandex_enabled"
 CONF_YANDEX_TRANSCODE = "yandex_transcode"
 CONF_YANDEX_MAX_HEIGHT = "yandex_max_height"
 CONF_YANDEX_AUDIO_AAC = "yandex_audio_aac"
+CONF_HA_STREAM_SOURCE = "ha_stream_source"
+
+HA_SOURCE_HLS_PREBUFFER = "hls_prebuffer"
+HA_SOURCE_DIRECT_RTSP = "direct_rtsp"
+HA_STREAM_SOURCES = [HA_SOURCE_HLS_PREBUFFER, HA_SOURCE_DIRECT_RTSP]
 
 # Apple Home / HKSV options
 CONF_HKSV_MODE = "hksv_mode"

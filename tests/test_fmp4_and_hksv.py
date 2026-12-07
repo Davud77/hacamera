@@ -89,6 +89,89 @@ class TestHksvProtocol(unittest.TestCase):
         self.assertTrue(uri.startswith("X-HM://"))
         self.assertEqual(len(uri), len("X-HM://") + 9 + 4)
 
+    def test_hap_camera_options_use_bytes_for_tlv_profiles(self) -> None:
+        import sys
+        import types
+        from custom_components.adaptive_cam_bridge.hksv.server import HksvAccessoryServer, HksvConfig
+
+        captured: dict = {}
+        pyhap_mod = types.ModuleType("pyhap")
+        pyhap_cam = types.ModuleType("pyhap.camera")
+        pyhap_cam.VIDEO_CODEC_PARAM_PROFILE_ID_TYPES = {
+            "BASELINE": b"\x00",
+            "MAIN": b"\x01",
+            "HIGH": b"\x02",
+        }
+        pyhap_cam.VIDEO_CODEC_PARAM_LEVEL_TYPES = {
+            "TYPE3_1": b"\x00",
+            "TYPE3_2": b"\x01",
+            "TYPE4_0": b"\x02",
+        }
+
+        class _FakeCamera:
+            category = 0
+
+            def __init__(self, options, driver, name):
+                captured["options"] = options
+
+            def add_preload_service(self, *a, **kw):
+                return types.SimpleNamespace(
+                    get_characteristic=lambda _n: types.SimpleNamespace(set_value=lambda _v: None)
+                )
+
+        pyhap_cam.Camera = _FakeCamera
+        pyhap_drv = types.ModuleType("pyhap.accessory_driver")
+
+        class _FakeDriver:
+            def __init__(self, **kw):
+                self.state = types.SimpleNamespace(port=51827, pincode=b"123-45-678", paired=False)
+
+            def add_accessory(self, accessory):
+                pass
+
+            async def async_start(self):
+                pass
+
+        pyhap_drv.AccessoryDriver = _FakeDriver
+        pyhap_const = types.ModuleType("pyhap.const")
+        pyhap_const.CATEGORY_CAMERA = 17
+        pyhap_loader = types.ModuleType("pyhap.loader")
+        pyhap_loader.Loader = lambda: object()
+
+        saved = {k: sys.modules.get(k) for k in ("pyhap", "pyhap.camera", "pyhap.accessory_driver", "pyhap.const", "pyhap.loader")}
+        sys.modules.update(
+            {
+                "pyhap": pyhap_mod,
+                "pyhap.camera": pyhap_cam,
+                "pyhap.accessory_driver": pyhap_drv,
+                "pyhap.const": pyhap_const,
+                "pyhap.loader": pyhap_loader,
+            }
+        )
+        try:
+            async def _run() -> None:
+                import tempfile
+                with tempfile.TemporaryDirectory() as tmp:
+                    srv = HksvAccessoryServer(
+                        HksvConfig(camera_name="TestCam", persist_path=os.path.join(tmp, "hksv.state")),
+                        get_fast_stream_url=lambda: "rtsp://127.0.0.1/1/2",
+                        get_record_stream_url=lambda: "rtsp://127.0.0.1/1/1",
+                        get_snapshot_bytes=lambda: b"",
+                    )
+                    await srv._start_hap_driver()
+
+            asyncio.run(_run())
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+        codec = captured["options"]["video"]["codec"]
+        self.assertTrue(all(isinstance(p, bytes) for p in codec["profiles"]))
+        self.assertTrue(all(isinstance(lv, bytes) for lv in codec["levels"]))
+
     @unittest.skipUnless(os.path.exists(FFMPEG_BIN), "ffmpeg required for fMP4 test")
     def test_real_ffmpeg_fmp4_parsing_and_prebuffer(self) -> None:
         async def _run() -> None:

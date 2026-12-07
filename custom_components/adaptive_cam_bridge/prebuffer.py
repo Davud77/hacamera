@@ -165,8 +165,9 @@ class HlsSegmentRing:
             except asyncio.CancelledError:
                 pass
         if self._tmpdir is not None:
-            self._tmpdir.cleanup()
+            tmpdir = self._tmpdir
             self._tmpdir = None
+            await asyncio.to_thread(tmpdir.cleanup)
 
     async def wait_ready(self, timeout: float = 3.0) -> bool:
         if self.is_ready:
@@ -212,7 +213,9 @@ class HlsSegmentRing:
 
     async def _run_loop(self) -> None:
         while self._running:
-            self._tmpdir = tempfile.TemporaryDirectory(prefix=f"acb_hls_{self.name}_")
+            self._tmpdir = await asyncio.to_thread(
+                tempfile.TemporaryDirectory, prefix=f"acb_hls_{self.name}_"
+            )
             workdir = self._tmpdir.name
             playlist_path = os.path.join(workdir, "index.m3u8")
             seg_pattern = os.path.join(workdir, "seg_%05d.ts")
@@ -240,8 +243,9 @@ class HlsSegmentRing:
                     self._proc.kill()
                     await self._proc.wait()
                 if self._tmpdir is not None:
-                    self._tmpdir.cleanup()
+                    tmpdir = self._tmpdir
                     self._tmpdir = None
+                    await asyncio.to_thread(tmpdir.cleanup)
 
             if self._running:
                 await asyncio.sleep(2.0)

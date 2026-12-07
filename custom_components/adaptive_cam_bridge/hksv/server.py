@@ -8,6 +8,7 @@ import io
 import logging
 import os
 import random
+import socket
 import string
 from typing import Any, Callable
 
@@ -43,6 +44,31 @@ class HksvConfig:
     postroll_sec: float = 10.0
     pass_through: bool = False
     ffmpeg_path: str = "ffmpeg"
+
+
+def _detect_local_ip() -> str:
+    """Return the local LAN IPv4 address for HomeKit SRTP endpoint advertisement."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.168.1.1", 80))
+            ip = sock.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except Exception:
+        pass
+    return "0.0.0.0"
+
+
+def _find_free_hap_port(preferred: int = 51827) -> int:
+    """Return `preferred` if available, else an ephemeral free TCP port."""
+    for port in (preferred, 0):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("0.0.0.0", port))
+                return int(sock.getsockname()[1])
+        except OSError:
+            continue
+    return preferred
 
 
 def generate_pincode() -> str:
@@ -178,8 +204,8 @@ class HksvAccessoryServer:
             await self._start_hap_driver()
         except ImportError:
             _LOGGER.warning("HAP-python not installed; HKSV HAP server running in HDS/fMP4-only mode")
-        except Exception as err:
-            _LOGGER.error("Failed to start HKSV HAP driver: %s", err)
+        except Exception:
+            _LOGGER.exception("Failed to start HKSV HAP driver")
 
         self._running = True
 
@@ -233,32 +259,53 @@ class HksvAccessoryServer:
                 pass
 
     async def _start_hap_driver(self) -> None:
+        from pyhap import camera as hap_camera  # type: ignore
         from pyhap.accessory_driver import AccessoryDriver  # type: ignore
         from pyhap.camera import Camera as HapCamera  # type: ignore
         from pyhap.const import CATEGORY_CAMERA  # type: ignore
+        from pyhap.loader import Loader  # type: ignore
 
         loop = asyncio.get_running_loop()
         await asyncio.to_thread(
             os.makedirs, os.path.dirname(self.config.persist_path), exist_ok=True
         )
-        driver = AccessoryDriver(
-            port=self.config.port or 51827,
+        hap_port = self.config.port or _find_free_hap_port(51827)
+        # Pre-load HAP characteristics/services JSON and AccessoryDriver off the event loop
+        loader = await asyncio.to_thread(Loader)
+        driver = await asyncio.to_thread(
+            AccessoryDriver,
+            port=hap_port,
             persist_file=self.config.persist_path,
             pincode=self.config.pin_code.encode("utf-8"),
+            loader=loader,
             loop=loop,
         )
+        if getattr(driver, "state", None) and getattr(driver.state, "pincode", None):
+            saved_pin = driver.state.pincode
+            if isinstance(saved_pin, (bytes, bytearray)):
+                self.config.pin_code = saved_pin.decode("utf-8", errors="ignore")
 
         fast_url = self._get_fast_stream_url()
+        lan_ip = _detect_local_ip()
         camera_options = {
             "video": {
                 "codec": {
-                    "profiles": [0, 1, 2],  # Baseline, Main, High
-                    "levels": [0, 1, 2],
+                    "profiles": [
+                        hap_camera.VIDEO_CODEC_PARAM_PROFILE_ID_TYPES["BASELINE"],
+                        hap_camera.VIDEO_CODEC_PARAM_PROFILE_ID_TYPES["MAIN"],
+                        hap_camera.VIDEO_CODEC_PARAM_PROFILE_ID_TYPES["HIGH"],
+                    ],
+                    "levels": [
+                        hap_camera.VIDEO_CODEC_PARAM_LEVEL_TYPES["TYPE3_1"],
+                        hap_camera.VIDEO_CODEC_PARAM_LEVEL_TYPES["TYPE3_2"],
+                        hap_camera.VIDEO_CODEC_PARAM_LEVEL_TYPES["TYPE4_0"],
+                    ],
                 },
                 "resolutions": [
                     [1920, 1080, 30],
                     [1280, 720, 30],
                     [640, 360, 15],
+                    [320, 240, 15],
                 ],
             },
             "audio": {
@@ -268,7 +315,7 @@ class HksvAccessoryServer:
                 ],
             },
             "srtp": True,
-            "address": "0.0.0.0",
+            "address": lan_ip,
             "start_stream_cmd": (
                 f"{self.config.ffmpeg_path} -hide_banner -loglevel error "
                 "-fflags nobuffer -flags low_delay "

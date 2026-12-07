@@ -123,6 +123,10 @@ class AdaptiveCamCoordinator:
         return await zeroconf.async_get_async_instance(self.hass)
 
     def _get_hksv_fast_url(self) -> str:
+        if self.engine.fast_ts_prebuffer is not None:
+            port = getattr(self.hass.http, "server_port", 8123) or 8123
+            scheme = "https" if getattr(self.hass.http, "ssl_certificate", None) else "http"
+            return f"{scheme}://127.0.0.1:{port}/api/{DOMAIN}/{self.entry_id}/stream.ts"
         prof = self.engine.fastest_profile or self.engine.get_active_profile()
         return prof.url if prof else ""
 

@@ -324,7 +324,11 @@ class TsGopPrebuffer:
         self._ready_event = asyncio.Event()
         self._last_error: str = ""
 
-        self._last_gop: bytes = b""
+        self._last_pat: bytes = b""
+        self._last_pmt: bytes = b""
+        self._pmt_pid: int | None = None
+        self._seen_video_keyframe: bool = False
+        self._gops: deque[bytes] = deque(maxlen=3)
         self._current_gop = bytearray()
         self._seg_buf = bytearray()
         self._seg_start_ts: float = 0.0
@@ -333,7 +337,7 @@ class TsGopPrebuffer:
 
     @property
     def is_ready(self) -> bool:
-        return bool(self._last_gop or len(self._current_gop) > TS_PACKET_SIZE * 10)
+        return len(self._gops) > 0
 
     def build_ffmpeg_command(self) -> list[str]:
         cmd = [
@@ -432,7 +436,7 @@ class TsGopPrebuffer:
             return self.is_ready
 
     def feed_ts_bytes(self, data: bytes) -> None:
-        """Process aligned 188-byte MPEG-TS packets into GOP prebuffer and HLS segments."""
+        """Process aligned 188-byte MPEG-TS packets into rolling IDR GOPs and HLS segments."""
         now = time.monotonic()
         if self._seg_start_ts <= 0.0:
             self._seg_start_ts = now
@@ -450,28 +454,82 @@ class TsGopPrebuffer:
 
             pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
             pusi = bool(pkt[1] & 0x40)
-            is_pat_start = pid == 0x0000 and pusi
+            afc = (pkt[3] & 0x30) >> 4
+            has_payload = afc in (1, 3)
 
-            if is_pat_start and len(self._current_gop) > TS_PACKET_SIZE * 4:
-                self._last_gop = bytes(self._current_gop)
-                self._current_gop.clear()
-                self._ready_event.set()
+            # Cache latest PAT and PMT tables so byte-0 always starts cleanly
+            if pid == 0x0000 and pusi:
+                self._last_pat = pkt
+                if has_payload:
+                    p_off = 4 + ((1 + pkt[4]) if afc == 3 else 0)
+                    if p_off + 12 < TS_PACKET_SIZE:
+                        # Pointer field + table header (8 bytes) + program_number (2) + pmt_pid (2)
+                        ptr = pkt[p_off]
+                        pmt_off = p_off + 1 + ptr + 10
+                        if pmt_off + 2 <= TS_PACKET_SIZE:
+                            self._pmt_pid = ((pkt[pmt_off] & 0x1F) << 8) | pkt[pmt_off + 1]
+            elif self._pmt_pid is not None and pid == self._pmt_pid and pusi:
+                self._last_pmt = pkt
 
-                if self.hls_ring is not None and now - self._seg_start_ts >= self.segment_time:
-                    seg_dur = min(max(now - self._seg_start_ts, 0.5), 6.0)
-                    self._seg_seq += 1
-                    self.hls_ring.add_segment(
-                        f"seg_{self._seg_seq:05d}.ts",
-                        seg_dur,
-                        bytes(self._seg_buf),
-                    )
+            # Detect true VIDEO keyframe: must be a video PES packet (stream_id 0xE0..0xEF)
+            # with random_access_indicator or H.264 SPS/IDR NAL unit.
+            # (Ignore AAC audio packets which also carry random_access_indicator in MPEG-TS!)
+            is_video_keyframe = False
+            if pusi and has_payload and pid not in (0x0000, self._pmt_pid):
+                pes_off = 4 + ((1 + pkt[4]) if afc == 3 else 0)
+                if pes_off + 4 <= TS_PACKET_SIZE and pkt[pes_off : pes_off + 3] == b"\x00\x00\x01":
+                    stream_id = pkt[pes_off + 3]
+                    if 0xE0 <= stream_id <= 0xEF:
+                        is_random_access = bool((afc == 3) and pkt[4] > 0 and (pkt[5] & 0x40))
+                        is_video_keyframe = is_random_access or (
+                            b"\x00\x00\x00\x01\x67" in pkt
+                            or b"\x00\x00\x01\x67" in pkt
+                            or b"\x00\x00\x00\x01\x65" in pkt
+                            or b"\x00\x00\x01\x65" in pkt
+                        )
+
+            if is_video_keyframe:
+                if not self._seen_video_keyframe:
+                    # Discard pre-keyframe audio/partial frames and start clean at first IDR keyframe
+                    self._seen_video_keyframe = True
+                    self._current_gop.clear()
+                    if self._last_pat:
+                        self._current_gop.extend(self._last_pat)
+                    if self._last_pmt:
+                        self._current_gop.extend(self._last_pmt)
                     self._seg_buf.clear()
+                    if self._last_pat:
+                        self._seg_buf.extend(self._last_pat)
+                    if self._last_pmt:
+                        self._seg_buf.extend(self._last_pmt)
                     self._seg_start_ts = now
+                elif len(self._current_gop) > TS_PACKET_SIZE * 10:
+                    self._gops.append(bytes(self._current_gop))
+                    self._current_gop.clear()
+                    if self._last_pat:
+                        self._current_gop.extend(self._last_pat)
+                    if self._last_pmt:
+                        self._current_gop.extend(self._last_pmt)
+                    self._ready_event.set()
+
+                    if self.hls_ring is not None and now - self._seg_start_ts >= self.segment_time:
+                        seg_dur = min(max(now - self._seg_start_ts, 0.5), 6.0)
+                        self._seg_seq += 1
+                        self.hls_ring.add_segment(
+                            f"seg_{self._seg_seq:05d}.ts",
+                            seg_dur,
+                            bytes(self._seg_buf),
+                        )
+                        self._seg_buf.clear()
+                        if self._last_pat:
+                            self._seg_buf.extend(self._last_pat)
+                        if self._last_pmt:
+                            self._seg_buf.extend(self._last_pmt)
+                        self._seg_start_ts = now
 
             self._current_gop.extend(pkt)
             if len(self._current_gop) > 4 * 1024 * 1024:
-                # Cap GOP buffer to 4 MB on malformed streams
-                self._last_gop = bytes(self._current_gop)
+                self._gops.append(bytes(self._current_gop))
                 self._current_gop.clear()
                 self._ready_event.set()
 
@@ -488,12 +546,16 @@ class TsGopPrebuffer:
             q.put_nowait(data)
 
     async def subscribe_stream(self) -> AsyncIterator[bytes]:
-        """Yield cached GOP bytes immediately, followed by live MPEG-TS chunks."""
+        """Yield buffered IDR GOPs immediately, followed by live MPEG-TS chunks."""
         q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
         self._subscribers.add(q)
         try:
-            initial = self._last_gop + bytes(self._current_gop)
+            initial = b"".join(self._gops) + bytes(self._current_gop)
+            if not initial:
+                initial = bytes(self._current_gop)
             if initial:
+                if self._last_pat and not initial.startswith(self._last_pat):
+                    initial = self._last_pat + self._last_pmt + initial
                 yield initial
             while True:
                 chunk = await q.get()

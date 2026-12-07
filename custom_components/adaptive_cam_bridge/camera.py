@@ -107,8 +107,8 @@ class AdaptiveBridgeCamera(Camera):
             and mode in ("auto", "fastest", "balanced")
             and engine.fast_ts_prebuffer is not None
         ):
-            if await engine.fast_ts_prebuffer.wait_ready(timeout=2.0):
-                port = getattr(self.hass.http, "server_port", 8123)
+            if await engine.fast_ts_prebuffer.wait_ready(timeout=3.5):
+                port = getattr(self.hass.http, "server_port", 8123) or 8123
                 scheme = "https" if getattr(self.hass.http, "ssl_certificate", None) else "http"
                 url = f"{scheme}://127.0.0.1:{port}{API_BASE_PATH}/{self.coordinator.entry_id}/stream.ts"
                 _LOGGER.debug("stream_source(%s) -> prebuffered TS %s", self.coordinator.camera_name, url)

@@ -178,6 +178,9 @@ class HksvAccessoryServer:
         self._active_recording_task: asyncio.Task[None] | None = None
         self._running = False
         self._last_shared_secret: bytes = b""
+        self._cached_snapshot: bytes = b""
+        self._snapshot_task: asyncio.Task[None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def xhm_uri(self) -> str:
@@ -203,6 +206,15 @@ class HksvAccessoryServer:
         """Start the HKSV fMP4 prebuffer, HDS server, and HAP AccessoryDriver."""
         if self._running:
             return
+        self._loop = asyncio.get_running_loop()
+        # Warm snapshot cache immediately so Apple Home gets instant JPEG on first poll
+        try:
+            snap = await self._get_snapshot_bytes()
+            if snap:
+                self._cached_snapshot = snap
+        except Exception:
+            pass
+
         await self.hds_server.start()
 
         rec_url = self._get_record_stream_url()
@@ -223,10 +235,13 @@ class HksvAccessoryServer:
             _LOGGER.exception("Failed to start HKSV HAP driver")
 
         self._running = True
+        self._snapshot_task = asyncio.create_task(self._snapshot_refresh_loop(), name="hksv_snap_refresh")
 
     async def stop(self) -> None:
         """Gracefully stop HKSV accessory server and fMP4 producer."""
         self._running = False
+        if self._snapshot_task and not self._snapshot_task.done():
+            self._snapshot_task.cancel()
         if self._active_recording_task and not self._active_recording_task.done():
             self._active_recording_task.cancel()
         if self.fmp4_producer:
@@ -273,6 +288,47 @@ class HksvAccessoryServer:
             except Exception:
                 pass
 
+    async def _snapshot_refresh_loop(self) -> None:
+        while self._running:
+            try:
+                snap = await self._get_snapshot_bytes()
+                if snap:
+                    self._cached_snapshot = snap
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            await asyncio.sleep(8.0)
+
+    def _get_snapshot_sync(self) -> bytes:
+        """Synchronous snapshot getter required by pyhap Camera.get_snapshot."""
+        if self._loop is not None:
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is None:
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(self._get_snapshot_bytes(), self._loop)
+                    snap = fut.result(timeout=2.0)
+                    if snap:
+                        self._cached_snapshot = snap
+                        return snap
+                except Exception:
+                    pass
+            elif self._loop is running:
+                # Trigger non-blocking refresh for next HomeKit poll and return cached JPEG immediately
+                self._loop.create_task(self._refresh_snapshot_once())
+        return self._cached_snapshot
+
+    async def _refresh_snapshot_once(self) -> None:
+        try:
+            snap = await self._get_snapshot_bytes()
+            if snap:
+                self._cached_snapshot = snap
+        except Exception:
+            pass
+
     async def _start_hap_driver(self) -> None:
         from pyhap import camera as hap_camera  # type: ignore
         from pyhap.accessory_driver import AccessoryDriver  # type: ignore
@@ -314,6 +370,7 @@ class HksvAccessoryServer:
                 self.config.pin_code = saved_pin.decode("utf-8", errors="ignore")
 
         fast_url = self._get_fast_stream_url()
+        rtsp_flag = "-rtsp_transport tcp " if fast_url.lower().startswith("rtsp://") else ""
         camera_options = {
             "video": {
                 "codec": {
@@ -346,9 +403,10 @@ class HksvAccessoryServer:
             "start_stream_cmd": (
                 f"{self.config.ffmpeg_path} -hide_banner -loglevel error "
                 "-fflags nobuffer -flags low_delay "
-                f"-rtsp_transport tcp -i {fast_url} "
+                "-probesize 150000 -analyzeduration 500000 "
+                f"{rtsp_flag}-i {fast_url} "
                 "-an -sn -dn -c:v libx264 -preset ultrafast -tune zerolatency "
-                "-pix_fmt yuv420p -r {fps} -f rawvideo -vf scale={width}:{height} "
+                "-pix_fmt yuv420p -g 15 -r {fps} -vf scale={width}:{height} "
                 "-b:v {v_max_bitrate}k -bufsize {v_max_bitrate}k "
                 "-payload_type 99 -ssrc {v_ssrc} -f rtp "
                 "-srtp_out_suite AES_CM_128_HMAC_SHA1_80 -srtp_out_params {v_srtp_key} "
@@ -359,9 +417,8 @@ class HksvAccessoryServer:
         parent = self
 
         class BridgeHapCamera(HapCamera):  # type: ignore[misc]
-            async def get_snapshot(self, image_size: dict[str, int]) -> bytes:
-                snap = await parent._get_snapshot_bytes()
-                return snap or b""
+            def get_snapshot(self, image_size: dict[str, int]) -> bytes:
+                return parent._get_snapshot_sync()
 
         acc = BridgeHapCamera(camera_options, driver, self.config.camera_name)
         acc.category = CATEGORY_CAMERA

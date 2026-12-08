@@ -121,11 +121,22 @@ def register_http_views(hass: HomeAssistant) -> None:
     domain_data["views_registered"] = True
 
 
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+    "Access-Control-Allow-Headers": "Origin, Content-Type, Accept, Authorization, Range",
+    "Access-Control-Expose-Headers": "Content-Length, Content-Range",
+}
+
+
 class _BaseBridgeView(HomeAssistantViewBase):
     requires_auth = False
 
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
+
+    async def options(self, request: web.Request, **kwargs: Any) -> web.Response:
+        return web.Response(status=204, headers=CORS_HEADERS)
 
     def _authorized(self, request: web.Request, entry_id: str) -> bool:
         if request.get("hass_user") is not None:
@@ -179,7 +190,7 @@ class YandexMasterPlaylistView(_BaseBridgeView):
         return web.Response(
             text=playlist,
             content_type="application/vnd.apple.mpegurl",
-            headers={"Cache-Control": "no-cache, no-store"},
+            headers={**CORS_HEADERS, "Cache-Control": "no-cache, no-store"},
         )
 
 
@@ -219,7 +230,7 @@ class HlsVariantPlaylistView(_BaseBridgeView):
         return web.Response(
             text=playlist,
             content_type="application/vnd.apple.mpegurl",
-            headers={"Cache-Control": "no-cache, no-store"},
+            headers={**CORS_HEADERS, "Cache-Control": "no-cache, no-store"},
         )
 
 
@@ -249,7 +260,7 @@ class HlsSegmentView(_BaseBridgeView):
         return web.Response(
             body=data,
             content_type="video/mp2t",
-            headers={"Cache-Control": "max-age=10"},
+            headers={**CORS_HEADERS, "Cache-Control": "max-age=10"},
         )
 
 

@@ -328,7 +328,7 @@ class TsGopPrebuffer:
         self._last_pmt: bytes = b""
         self._pmt_pid: int | None = None
         self._seen_video_keyframe: bool = False
-        self._gops: deque[bytes] = deque(maxlen=3)
+        self._gops: deque[bytes] = deque(maxlen=5)
         self._current_gop = bytearray()
         self._seg_buf = bytearray()
         self._seg_start_ts: float = 0.0

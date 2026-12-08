@@ -338,13 +338,20 @@ class AdaptiveStreamEngine:
             cand = build_tiandy_candidates(host, port, username, password)
             if not profiles:
                 for tier_key, urls in cand.items():
+                    is_sub = tier_key in ("sub", "third")
                     for idx, url in enumerate(urls):
                         add_profile(
                             StreamProfile(
                                 name=f"tiandy_{tier_key}_{idx + 1}",
                                 url=url,
-                                tier="fastest" if tier_key in ("sub", "third") else "highest",
+                                tier="fastest" if is_sub else "highest",
                                 protocol="rtsp",
+                                width=704 if is_sub else 3200,
+                                height=576 if is_sub else 1800,
+                                fps=10.0 if is_sub else 25.0,
+                                video_codec="h264" if is_sub else "hevc",
+                                audio_codec="" if is_sub else "pcm_alaw",
+                                has_audio=not is_sub,
                             )
                         )
             self.snapshot_urls.extend(build_tiandy_snapshot_candidates(host, onvif_port, username, password))

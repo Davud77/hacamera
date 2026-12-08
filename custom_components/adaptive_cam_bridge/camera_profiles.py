@@ -76,6 +76,8 @@ class StreamProfile:
         # Weight measured handshake latency alongside pixel/codec weight so GOP jitter
         # during probing never causes a heavy 6MP HEVC stream to outrank a light H.264 substream.
         base = min(self.startup_latency_ms, 5000.0) * 0.4
+        if self.tier == "highest":
+            base += 3000.0
         if self.pixels > 0:
             base += (self.pixels / 1_000_000) * 900.0
         if self.is_h265:

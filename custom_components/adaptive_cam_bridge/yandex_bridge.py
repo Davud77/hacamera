@@ -278,7 +278,8 @@ class StreamTsView(_BaseBridgeView):
         if prebuf is None:
             return web.Response(status=503, text="TS prebuffer disabled")
 
-        await prebuf.wait_ready(timeout=4.0)
+        if not await prebuf.wait_ready(timeout=6.0):
+            return web.Response(status=503, text="TS prebuffer not ready yet")
         resp = web.StreamResponse(
             status=200,
             headers={

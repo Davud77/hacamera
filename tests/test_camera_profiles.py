@@ -85,6 +85,11 @@ class TestCameraProfiles(unittest.TestCase):
         self.assertLess(sub_h264.speed_score, main_hevc.speed_score)
         self.assertGreater(main_hevc.quality_score, sub_h264.quality_score)
 
+    def test_unprobed_offline_fallback_prefers_fastest_tier(self) -> None:
+        unprobed_main = StreamProfile(name="tiandy_main_1", url="rtsp://x/1/1", tier="highest")
+        unprobed_sub = StreamProfile(name="tiandy_sub_1", url="rtsp://x/1/2", tier="fastest")
+        self.assertLess(unprobed_sub.speed_score, unprobed_main.speed_score)
+
 
 if __name__ == "__main__":
     unittest.main()

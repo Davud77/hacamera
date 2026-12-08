@@ -28,6 +28,21 @@ YANDEX_SKILL_CLIENT_ID = "adaptive-cam-bridge"
 TOKEN_TTL_SECONDS = 30 * 24 * 3600
 AUTH_CODE_TTL_SECONDS = 300
 STORAGE_KEY = f"{DOMAIN}.yandex_skill"
+ENABLE_YANDEX_TEST_VARIANTS = True
+
+# Diagnostic camera stream variants exposed alongside the main camera while testing
+# suffix -> (suffix label, delivery kind, target path/tier)
+YANDEX_TEST_CAMERA_VARIANTS: tuple[tuple[str, str, str, str], ...] = (
+    ("v1_fast_direct", "TEST 1 Fast 16:9", "hls", "fast"),
+    ("v2_raw_copy", "TEST 2 Raw Copy", "hls", "raw_fast"),
+    ("v3_high_1080", "TEST 3 1080p+Звук", "hls", "high"),
+    ("v4_high_720", "TEST 4 720p+Звук", "hls", "high720"),
+    ("v5_master_plain", "TEST 5 Master NoCodecs", "master", "plain"),
+    ("v6_legacy_fast", "TEST 6 Как v1.0.12", "hls", "legacy_fast"),
+)
+YANDEX_TEST_VARIANT_MAP: dict[str, tuple[str, str, str]] = {
+    sfx: (label, kind, target) for sfx, label, kind, target in YANDEX_TEST_CAMERA_VARIANTS
+}
 STORAGE_VERSION = 1
 
 
@@ -347,6 +362,7 @@ class YandexOAuthTokenView(_SkillViewBase):
         else:
             return web.json_response({"error": "unsupported_grant_type"}, status=400)
 
+        _LOGGER.info("YandexSkill OAuth token issued grant_type=%s ip=%s", grant_type, request.remote)
         return web.json_response(
             {
                 "access_token": _sign_oauth_token(state.signing_key, "at", TOKEN_TTL_SECONDS),
@@ -362,9 +378,11 @@ class YandexSkillHealthView(_SkillViewBase):
     name = f"api:{DOMAIN}:yandex_skill_health"
 
     async def head(self, request: web.Request) -> web.Response:
+        _LOGGER.info("YandexSkill HEAD /v1.0 ip=%s", request.remote)
         return web.Response(status=200)
 
     async def get(self, request: web.Request) -> web.Response:
+        _LOGGER.info("YandexSkill GET /v1.0 ip=%s", request.remote)
         return web.json_response({"status": "ok"})
 
 
@@ -374,9 +392,28 @@ class YandexSkillUnlinkView(_SkillViewBase):
 
     async def post(self, request: web.Request) -> web.Response:
         if not self._check_bearer(request):
+            _LOGGER.warning("YandexSkill unlink 401 ip=%s", request.remote)
             return web.Response(status=401, text="Unauthorized")
         req_id = request.headers.get("X-Request-Id", "")
+        _LOGGER.info("YandexSkill unlink req=%s ip=%s", req_id, request.remote)
         return web.json_response({"request_id": req_id})
+
+
+def _camera_device_dict(dev_id: str, name: str, dev_info: dict[str, str]) -> dict[str, Any]:
+    return {
+        "id": dev_id,
+        "name": name,
+        "type": "devices.types.camera",
+        "capabilities": [
+            {
+                "type": "devices.capabilities.video_stream",
+                "retrievable": False,
+                "reportable": False,
+                "parameters": {"protocols": ["hls"]},
+            }
+        ],
+        "device_info": dev_info,
+    }
 
 
 class YandexSkillDevicesView(_SkillViewBase):
@@ -385,6 +422,7 @@ class YandexSkillDevicesView(_SkillViewBase):
 
     async def get(self, request: web.Request) -> web.Response:
         if not self._check_bearer(request):
+            _LOGGER.warning("YandexSkill devices 401 ip=%s", request.remote)
             return web.Response(status=401, text="Unauthorized")
 
         req_id = request.headers.get("X-Request-Id", "")
@@ -397,22 +435,12 @@ class YandexSkillDevicesView(_SkillViewBase):
                 "manufacturer": "Adaptive Cam Bridge",
                 "model": "Tiandy / Multi-Stream Bridge",
             }
-            devices.append(
-                {
-                    "id": entry_id,
-                    "name": coord.camera_name,
-                    "type": "devices.types.camera",
-                    "capabilities": [
-                        {
-                            "type": "devices.capabilities.video_stream",
-                            "retrievable": False,
-                            "reportable": False,
-                            "parameters": {"protocols": ["hls"]},
-                        }
-                    ],
-                    "device_info": dev_info,
-                }
-            )
+            devices.append(_camera_device_dict(entry_id, coord.camera_name, dev_info))
+            if ENABLE_YANDEX_TEST_VARIANTS:
+                for sfx, label, _, _ in YANDEX_TEST_CAMERA_VARIANTS:
+                    devices.append(
+                        _camera_device_dict(f"{entry_id}:{sfx}", f"{coord.camera_name} [{label}]", dev_info)
+                    )
             devices.append(
                 {
                     "id": f"{entry_id}:ir",
@@ -447,7 +475,7 @@ class YandexSkillDevicesView(_SkillViewBase):
                     "device_info": dev_info,
                 }
             )
-        _LOGGER.debug("YandexSkill devices list (%d entities)", len(devices))
+        _LOGGER.info("YandexSkill devices list req=%s count=%d ip=%s", req_id, len(devices), request.remote)
         return web.json_response(
             {
                 "request_id": req_id,
@@ -511,12 +539,14 @@ class YandexSkillActionView(_SkillViewBase):
 
     async def post(self, request: web.Request) -> web.Response:
         if not self._check_bearer(request):
+            _LOGGER.warning("YandexSkill action 401 ip=%s", request.remote)
             return web.Response(status=401, text="Unauthorized")
 
         req_id = request.headers.get("X-Request-Id", "")
         body = await request.json()
         origin = _external_https_origin(self.hass, request)
         signer: SignedStreamToken = _get_signer(self.hass)
+        _LOGGER.info("YandexSkill action req=%s ip=%s body=%s", req_id, request.remote, body)
 
         devices_out: list[dict[str, Any]] = []
         for dev in body.get("payload", {}).get("devices", []):
@@ -529,7 +559,10 @@ class YandexSkillActionView(_SkillViewBase):
                 ctype = cap.get("type")
                 cstate = cap.get("state", {})
                 inst = cstate.get("instance")
-                if ctype == "devices.capabilities.video_stream" and inst == "get_stream" and not suffix:
+                is_cam_stream = ctype == "devices.capabilities.video_stream" and inst == "get_stream" and (
+                    not suffix or suffix in YANDEX_TEST_VARIANT_MAP
+                )
+                if is_cam_stream:
                     if coord is None:
                         caps_out.append(
                             {
@@ -542,13 +575,42 @@ class YandexSkillActionView(_SkillViewBase):
                         )
                         continue
                     coord.engine.notify_playback_started()
-                    if hasattr(coord.engine, "ensure_high_hls_started"):
-                        await coord.engine.ensure_high_hls_started()
-                    if coord.engine.fast_hls_ring:
-                        await coord.engine.fast_hls_ring.wait_ready(timeout=1.5)
                     stream_token = signer.sign(base_id, ttl_seconds=86400)
-                    stream_url = f"{origin}{API_BASE_PATH}/{base_id}/yandex/master.m3u8?token={stream_token}"
-                    _LOGGER.debug("YandexSkill get_stream for %s -> %s", base_id, f"{origin}{API_BASE_PATH}/{base_id}/yandex/master.m3u8")
+                    if not suffix:
+                        if hasattr(coord.engine, "ensure_high_hls_started"):
+                            await coord.engine.ensure_high_hls_started()
+                        if coord.engine.fast_hls_ring:
+                            await coord.engine.fast_hls_ring.wait_ready(timeout=1.5)
+                        stream_path = f"{API_BASE_PATH}/{base_id}/yandex/master.m3u8?token={stream_token}"
+                    else:
+                        _, kind, target = YANDEX_TEST_VARIANT_MAP[suffix]
+                        if kind == "master":
+                            if hasattr(coord.engine, "ensure_high_hls_started"):
+                                await coord.engine.ensure_high_hls_started()
+                            if coord.engine.fast_hls_ring:
+                                await coord.engine.fast_hls_ring.wait_ready(timeout=1.5)
+                            stream_path = (
+                                f"{API_BASE_PATH}/{base_id}/yandex/master.m3u8?variant={target}&token={stream_token}"
+                            )
+                        else:
+                            if target == "high" and hasattr(coord.engine, "ensure_high_hls_started"):
+                                await coord.engine.ensure_high_hls_started()
+                                if coord.engine.high_hls_ring:
+                                    await coord.engine.high_hls_ring.wait_ready(timeout=4.0)
+                            elif target in getattr(coord.engine, "extra_hls_rings", {}):
+                                ring = await coord.engine.ensure_extra_hls_started(target)
+                                if ring:
+                                    await ring.wait_ready(timeout=4.0)
+                            elif coord.engine.fast_hls_ring:
+                                await coord.engine.fast_hls_ring.wait_ready(timeout=2.0)
+                            stream_path = f"{API_BASE_PATH}/{base_id}/hls/{target}/playlist.m3u8?token={stream_token}"
+
+                    stream_url = f"{origin}{stream_path}"
+                    _LOGGER.info(
+                        "YandexSkill get_stream dev=%s -> %s",
+                        dev_id,
+                        stream_url.split("token=")[0] + "token=***",
+                    )
                     caps_out.append(
                         {
                             "type": ctype,

@@ -46,6 +46,7 @@ class _DummyRequest:
         self.headers = headers or {}
         self.host = host
         self.content_type = content_type
+        self.remote = "1.2.3.4"
 
     async def post(self) -> dict[str, str]:
         return self._post_data
@@ -214,12 +215,14 @@ class TestYandexDirectSkill(unittest.TestCase):
             dev_json = _read_json(dev_resp)
             self.assertEqual(dev_json["request_id"], "req-1")
             devs = dev_json["payload"]["devices"]
-            self.assertEqual(len(devs), 3)
-            self.assertEqual(devs[0]["id"], "entry_abc123")
-            self.assertEqual(devs[0]["type"], "devices.types.camera")
-            self.assertEqual(devs[0]["capabilities"][0]["parameters"]["protocols"], ["hls"])
-            self.assertEqual(devs[1]["id"], "entry_abc123:ir")
-            self.assertEqual(devs[2]["id"], "entry_abc123:motion")
+            devs_by_id = {d["id"]: d for d in devs}
+            self.assertIn("entry_abc123", devs_by_id)
+            self.assertIn("entry_abc123:ir", devs_by_id)
+            self.assertIn("entry_abc123:motion", devs_by_id)
+            for sfx in ("v1_fast_direct", "v2_raw_copy", "v3_high_1080", "v4_high_720", "v5_master_plain", "v6_legacy_fast"):
+                self.assertIn(f"entry_abc123:{sfx}", devs_by_id)
+            self.assertEqual(devs_by_id["entry_abc123"]["type"], "devices.types.camera")
+            self.assertEqual(devs_by_id["entry_abc123"]["capabilities"][0]["parameters"]["protocols"], ["hls"])
 
             # 5. POST /v1.0/user/devices/query
             q_resp = await YandexSkillQueryView(hass).post(
@@ -293,6 +296,44 @@ class TestYandexDirectSkill(unittest.TestCase):
 
             # Verify token signed by persisted signer
             stream_token = parse_qs(urlparse(stream_url).query)["token"][0]
+
+            # Test diagnostic variant stream URLs
+            var_resp = await YandexSkillActionView(hass).post(
+                _DummyRequest(
+                    method="POST",
+                    headers=auth_headers,
+                    json_data={
+                        "payload": {
+                            "devices": [
+                                {
+                                    "id": "entry_abc123:v1_fast_direct",
+                                    "capabilities": [
+                                        {
+                                            "type": "devices.capabilities.video_stream",
+                                            "state": {"instance": "get_stream", "value": {"protocols": ["hls"]}},
+                                        }
+                                    ],
+                                },
+                                {
+                                    "id": "entry_abc123:v5_master_plain",
+                                    "capabilities": [
+                                        {
+                                            "type": "devices.capabilities.video_stream",
+                                            "state": {"instance": "get_stream", "value": {"protocols": ["hls"]}},
+                                        }
+                                    ],
+                                },
+                            ]
+                        }
+                    },
+                )
+            )
+            self.assertEqual(var_resp.status, 200)
+            var_json = _read_json(var_resp)
+            u1 = var_json["payload"]["devices"][0]["capabilities"][0]["state"]["value"]["stream_url"]
+            u5 = var_json["payload"]["devices"][1]["capabilities"][0]["state"]["value"]["stream_url"]
+            self.assertIn("/hls/fast/playlist.m3u8?token=", u1)
+            self.assertIn("/yandex/master.m3u8?variant=plain&token=", u5)
             signer: SignedStreamToken = hass.data[DOMAIN]["token_signer"]
             self.assertTrue(signer.verify("entry_abc123", stream_token))
 

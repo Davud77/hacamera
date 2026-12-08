@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import logging
 import math
 import os
+import re
 import tempfile
 import time
 from typing import AsyncIterator
@@ -14,6 +15,12 @@ from typing import AsyncIterator
 _LOGGER = logging.getLogger(__name__)
 
 TS_PACKET_SIZE = 188
+
+
+def _redact_cmd(cmd: list[str]) -> str:
+    """Format FFmpeg command safely for logs with RTSP credentials masked."""
+    masked = [re.sub(r"://([^:@/\s]+):([^@/\s]+)@", r"://\1:***@", str(part)) for part in cmd]
+    return " ".join(masked)
 
 
 @dataclass(slots=True)
@@ -247,6 +254,7 @@ class HlsSegmentRing:
         """Add or update a segment in the rolling RAM ring (used by runner & tests)."""
         if name in self._segment_map:
             return
+        was_empty = len(self._segments) == 0
         if len(self._segments) == self.window_size:
             evicted = self._segments.popleft()
             self._segment_map.pop(evicted.name, None)
@@ -255,6 +263,14 @@ class HlsSegmentRing:
         self._segments.append(seg)
         self._segment_map[name] = seg
         self._ready_event.set()
+        if was_empty:
+            _LOGGER.info(
+                "HLS ring %s READY: first segment %s (%.2fs, %d bytes)",
+                self.name,
+                name,
+                duration,
+                len(data),
+            )
 
     async def _run_loop(self) -> None:
         while self._running:
@@ -265,6 +281,7 @@ class HlsSegmentRing:
             playlist_path = os.path.join(workdir, "index.m3u8")
             seg_pattern = os.path.join(workdir, "seg_%05d.ts")
             cmd = self.build_ffmpeg_command(playlist_path, seg_pattern)
+            _LOGGER.info("HLS ring %s starting FFmpeg: %s", self.name, _redact_cmd(cmd))
             try:
                 self._proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -274,12 +291,18 @@ class HlsSegmentRing:
                 while self._running and self._proc.returncode is None:
                     await asyncio.to_thread(self._sync_from_disk, workdir, playlist_path)
                     await asyncio.sleep(0.25)
+                rc = self._proc.returncode
                 if self._proc.stderr:
                     err_bytes = await self._proc.stderr.read()
                     if err_bytes:
                         self._last_error = err_bytes.decode("utf-8", errors="replace").strip()
-                        if self._running:
-                            _LOGGER.warning("HLS ring %s FFmpeg exited: %s", self.name, self._last_error[-400:])
+                if self._running:
+                    _LOGGER.warning(
+                        "HLS ring %s FFmpeg exited rc=%s: %s",
+                        self.name,
+                        rc,
+                        self._last_error[-400:] if self._last_error else "(no stderr)",
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as err:
@@ -581,6 +604,7 @@ class TsGopPrebuffer:
     async def _run_loop(self) -> None:
         while self._running:
             cmd = self.build_ffmpeg_command()
+            _LOGGER.info("TS prebuffer %s starting FFmpeg: %s", self.name, _redact_cmd(cmd))
             carry = bytearray()
             try:
                 self._proc = await asyncio.create_subprocess_exec(
@@ -589,6 +613,7 @@ class TsGopPrebuffer:
                     stderr=asyncio.subprocess.PIPE,
                 )
                 assert self._proc.stdout is not None
+                first_ready_logged = False
                 while self._running:
                     raw = await self._proc.stdout.read(65536)
                     if not raw:
@@ -599,12 +624,26 @@ class TsGopPrebuffer:
                         chunk = bytes(carry[:aligned_len])
                         del carry[:aligned_len]
                         self.feed_ts_bytes(chunk)
+                        if self.is_ready and not first_ready_logged:
+                            first_ready_logged = True
+                            _LOGGER.info(
+                                "TS prebuffer %s READY (gops=%d, hls_segs=%d)",
+                                self.name,
+                                len(self._gops),
+                                len(self.hls_ring._segments) if self.hls_ring else 0,
+                            )
+                rc = await self._proc.wait()
                 if self._proc.stderr:
                     err_bytes = await self._proc.stderr.read()
                     if err_bytes:
                         self._last_error = err_bytes.decode("utf-8", errors="replace").strip()
-                        if self._running:
-                            _LOGGER.warning("TS prebuffer %s FFmpeg exited: %s", self.name, self._last_error[-400:])
+                if self._running:
+                    _LOGGER.warning(
+                        "TS prebuffer %s FFmpeg exited rc=%s: %s",
+                        self.name,
+                        rc,
+                        self._last_error[-400:] if self._last_error else "(no stderr)",
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as err:

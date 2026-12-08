@@ -66,10 +66,12 @@ def render_yandex_master_playlist(
     token: str = "",
     adaptive_mode: bool = False,
     highest_first: bool = False,
+    include_codecs: bool = True,
 ) -> str:
     """Render a Yandex Smart Home compatible ABR HLS master playlist."""
-    codecs_fast = 'avc1.4d401f,mp4a.40.2' if has_audio else 'avc1.4d401f'
-    codecs_high = 'avc1.4d4028,mp4a.40.2' if has_audio else 'avc1.4d4028'
+    # Match FFmpeg -tune zerolatency Constrained Baseline L3.1 / L4.0 output
+    codecs_fast = 'avc1.42e01f,mp4a.40.2' if has_audio else 'avc1.42e01f'
+    codecs_high = 'avc1.42e028,mp4a.40.2' if has_audio else 'avc1.42e028'
     q = f"?token={token}" if token else ""
 
     if adaptive_mode:
@@ -86,16 +88,22 @@ def render_yandex_master_playlist(
             ]
         ) + "\n"
 
+    fast_attrs = f"BANDWIDTH=900000,AVERAGE-BANDWIDTH=750000,RESOLUTION={fast_res[0]}x{fast_res[1]}"
+    if include_codecs:
+        fast_attrs += f',CODECS="{codecs_fast}"'
     fast_entry = [
-        f'#EXT-X-STREAM-INF:BANDWIDTH=900000,AVERAGE-BANDWIDTH=750000,RESOLUTION={fast_res[0]}x{fast_res[1]},CODECS="{codecs_fast}"',
+        f"#EXT-X-STREAM-INF:{fast_attrs}",
         f"{API_BASE_PATH}/{entry_id}/hls/fast/playlist.m3u8{q}",
     ]
     high_entry: list[str] = []
     if high_res is not None:
         w = min(1920, max(320, high_res[0]))
         h = min(1080, max(240, high_res[1]))
+        high_attrs = f"BANDWIDTH=3200000,AVERAGE-BANDWIDTH=2600000,RESOLUTION={w}x{h}"
+        if include_codecs:
+            high_attrs += f',CODECS="{codecs_high}"'
         high_entry = [
-            f'#EXT-X-STREAM-INF:BANDWIDTH=3200000,AVERAGE-BANDWIDTH=2600000,RESOLUTION={w}x{h},CODECS="{codecs_high}"',
+            f"#EXT-X-STREAM-INF:{high_attrs}",
             f"{API_BASE_PATH}/{entry_id}/hls/high/playlist.m3u8{q}",
         ]
 
@@ -107,6 +115,31 @@ def render_yandex_master_playlist(
         lines.extend(fast_entry)
         lines.extend(high_entry)
     return "\n".join(lines) + "\n"
+
+
+def _req_meta(request: web.Request) -> str:
+    """Summarize client IP and User-Agent without leaking auth tokens."""
+    remote = getattr(request, "remote", None) or "?"
+    ua = ""
+    hdrs = getattr(request, "headers", None)
+    if hdrs:
+        ua = str(hdrs.get("User-Agent", ""))[:70]
+        rng = hdrs.get("Range")
+        if rng:
+            ua += f" Range={rng}"
+    return f"ip={remote} ua='{ua}'"
+
+
+async def _resolve_hls_ring(coord: AdaptiveCamCoordinator, tier: str):
+    """Resolve an active or lazy-started HLS ring by tier name."""
+    if tier == "high" and coord.engine.high_hls_ring is not None:
+        await coord.engine.ensure_high_hls_started()
+        return coord.engine.high_hls_ring, 5.0
+    extra_rings = getattr(coord.engine, "extra_hls_rings", None) or {}
+    if tier in extra_rings:
+        ring = await coord.engine.ensure_extra_hls_started(tier)
+        return ring, 5.0
+    return coord.engine.fast_hls_ring, 2.5
 
 
 def _get_coordinator(hass: HomeAssistant, entry_id: str) -> AdaptiveCamCoordinator | None:
@@ -176,12 +209,18 @@ class YandexMasterPlaylistView(_BaseBridgeView):
     url = f"{API_BASE_PATH}/{{entry_id}}/yandex/master.m3u8"
     name = f"api:{DOMAIN}:yandex_master"
 
+    async def head(self, request: web.Request, entry_id: str) -> web.Response:
+        resp = await self.get(request, entry_id)
+        return web.Response(status=resp.status, content_type=resp.content_type, headers=resp.headers)
+
     async def get(self, request: web.Request, entry_id: str) -> web.Response:
+        meta = _req_meta(request)
         if not self._authorized(request, entry_id):
-            _LOGGER.warning("Unauthorized master.m3u8 request for %s from %s", entry_id, request.remote)
+            _LOGGER.warning("Unauthorized master.m3u8 for %s (%s)", entry_id, meta)
             return web.Response(status=401, text="Unauthorized")
         coord = _get_coordinator(self.hass, entry_id)
         if not coord:
+            _LOGGER.warning("404 master.m3u8 for %s (%s)", entry_id, meta)
             return web.Response(status=404, text="Camera entry not found")
 
         fast = coord.engine.fastest_profile
@@ -208,6 +247,8 @@ class YandexMasterPlaylistView(_BaseBridgeView):
             )
         )
         token = request.query.get("token", "")
+        variant = str(request.query.get("variant") or "")
+        include_codecs = variant != "plain"
         highest_first = bool(coord.engine.stream_mode == "highest" and high_res is not None)
         playlist = render_yandex_master_playlist(
             entry_id=entry_id,
@@ -217,10 +258,14 @@ class YandexMasterPlaylistView(_BaseBridgeView):
             token=token,
             adaptive_mode=False,
             highest_first=highest_first,
+            include_codecs=include_codecs,
         )
-        _LOGGER.debug(
-            "Served master.m3u8 for %s (mode=%s, fast=%s, high=%s, fast_ready=%s, high_ready=%s)",
+        _LOGGER.info(
+            "Served %s master.m3u8 for %s (%s, variant=%s, mode=%s, fast=%s, high=%s, fast_ready=%s, high_ready=%s)",
+            getattr(request, "method", "GET"),
             entry_id,
+            meta,
+            variant or "default",
             coord.engine.stream_mode,
             fast_res,
             high_res,
@@ -239,12 +284,18 @@ class HlsVariantPlaylistView(_BaseBridgeView):
     url = f"{API_BASE_PATH}/{{entry_id}}/hls/{{tier}}/playlist.m3u8"
     name = f"api:{DOMAIN}:hls_variant"
 
+    async def head(self, request: web.Request, entry_id: str, tier: str) -> web.Response:
+        resp = await self.get(request, entry_id, tier)
+        return web.Response(status=resp.status, content_type=resp.content_type, headers=resp.headers)
+
     async def get(self, request: web.Request, entry_id: str, tier: str) -> web.Response:
+        meta = _req_meta(request)
         if not self._authorized(request, entry_id):
-            _LOGGER.warning("Unauthorized hls/%s/playlist.m3u8 for %s", tier, entry_id)
+            _LOGGER.warning("Unauthorized hls/%s/playlist.m3u8 for %s (%s)", tier, entry_id, meta)
             return web.Response(status=401, text="Unauthorized")
         coord = _get_coordinator(self.hass, entry_id)
         if not coord:
+            _LOGGER.warning("404 hls/%s/playlist.m3u8 for %s (%s)", tier, entry_id, meta)
             return web.Response(status=404, text="Camera entry not found")
 
         token = request.query.get("token", "")
@@ -275,24 +326,20 @@ class HlsVariantPlaylistView(_BaseBridgeView):
                 headers={**CORS_HEADERS, "Cache-Control": "no-cache, no-store"},
             )
 
-        if tier == "high" and coord.engine.high_hls_ring is not None:
-            await coord.engine.ensure_high_hls_started()
-            ring = coord.engine.high_hls_ring
-            wait_sec = 4.0
-        else:
-            ring = coord.engine.fast_hls_ring
-            wait_sec = 2.5
+        ring, wait_sec = await _resolve_hls_ring(coord, tier)
         if ring is None:
             ring = coord.engine.fast_hls_ring
         if ring is None:
+            _LOGGER.warning("HLS %s disabled for %s (%s)", tier, entry_id, meta)
             return web.Response(status=503, text="HLS prebuffer disabled")
 
         await ring.wait_ready(timeout=wait_sec)
         if not ring.is_ready:
             _LOGGER.warning(
-                "HLS %s playlist empty for %s (err=%s), returning 503",
+                "HLS %s playlist empty for %s (%s, err=%s), returning 503",
                 tier,
                 entry_id,
+                meta,
                 ring.last_error[-200:] if ring.last_error else "warming up",
             )
             return web.Response(
@@ -309,7 +356,18 @@ class HlsVariantPlaylistView(_BaseBridgeView):
             ]
             playlist = "\n".join(lines) + "\n"
 
-        _LOGGER.debug("Served hls/%s/playlist.m3u8 for %s (%d segs)", tier, entry_id, len(ring._segments))
+        segs = list(ring._segments)
+        seg_summary = f"{segs[0].name}..{segs[-1].name}" if segs else "none"
+        _LOGGER.info(
+            "Served %s hls/%s/playlist.m3u8 for %s (seq=%d, segs=%d [%s], %s)",
+            getattr(request, "method", "GET"),
+            tier,
+            entry_id,
+            ring._media_sequence,
+            len(segs),
+            seg_summary,
+            meta,
+        )
         return web.Response(
             text=playlist,
             content_type="application/vnd.apple.mpegurl",
@@ -321,8 +379,14 @@ class HlsSegmentView(_BaseBridgeView):
     url = f"{API_BASE_PATH}/{{entry_id}}/hls/{{tier}}/{{segment}}"
     name = f"api:{DOMAIN}:hls_segment"
 
+    async def head(self, request: web.Request, entry_id: str, tier: str, segment: str) -> web.Response:
+        resp = await self.get(request, entry_id, tier, segment)
+        return web.Response(status=resp.status, content_type=resp.content_type, headers=resp.headers)
+
     async def get(self, request: web.Request, entry_id: str, tier: str, segment: str) -> web.Response:
+        meta = _req_meta(request)
         if not self._authorized(request, entry_id):
+            _LOGGER.warning("Unauthorized segment %s/%s for %s (%s)", tier, segment, entry_id, meta)
             return web.Response(status=401, text="Unauthorized")
         coord = _get_coordinator(self.hass, entry_id)
         if not coord:
@@ -331,25 +395,34 @@ class HlsSegmentView(_BaseBridgeView):
         if tier == "adaptive":
             data = coord.engine.adaptive_hls_session.get_segment(segment)
             if data is None:
+                _LOGGER.warning("404 adaptive segment %s for %s (%s)", segment, entry_id, meta)
                 return web.Response(status=404, text="Adaptive segment expired or missing")
+            _LOGGER.info("Served segment adaptive/%s for %s (%d bytes, %s)", segment, entry_id, len(data), meta)
             return web.Response(
                 body=data,
                 content_type="video/mp2t",
                 headers={**CORS_HEADERS, "Cache-Control": "max-age=10"},
             )
 
-        if tier == "high" and coord.engine.high_hls_ring is not None:
-            await coord.engine.ensure_high_hls_started()
-            ring = coord.engine.high_hls_ring
-        else:
-            ring = coord.engine.fast_hls_ring
+        ring, _ = await _resolve_hls_ring(coord, tier)
         if ring is None:
+            _LOGGER.warning("404 segment %s/%s: ring not active (%s)", tier, segment, meta)
             return web.Response(status=404, text="Ring not active")
 
         data = ring.get_segment(segment)
         if data is None:
+            _LOGGER.warning("404 segment %s/%s expired/missing (%s)", tier, segment, meta)
             return web.Response(status=404, text="Segment expired or missing")
 
+        _LOGGER.info(
+            "Served %s segment %s/%s for %s (%d bytes, %s)",
+            getattr(request, "method", "GET"),
+            tier,
+            segment,
+            entry_id,
+            len(data),
+            meta,
+        )
         return web.Response(
             body=data,
             content_type="video/mp2t",
@@ -364,7 +437,9 @@ class StreamTsView(_BaseBridgeView):
     name = f"api:{DOMAIN}:stream_ts"
 
     async def get(self, request: web.Request, entry_id: str) -> web.StreamResponse:
+        meta = _req_meta(request)
         if not self._authorized(request, entry_id):
+            _LOGGER.warning("Unauthorized stream.ts for %s (%s)", entry_id, meta)
             return web.Response(status=401, text="Unauthorized")
         coord = _get_coordinator(self.hass, entry_id)
         if not coord:
@@ -376,11 +451,13 @@ class StreamTsView(_BaseBridgeView):
 
         if not await prebuf.wait_ready(timeout=6.0):
             _LOGGER.warning(
-                "StreamTsView 503 for %s (prebuffer not ready, err=%s)",
+                "StreamTsView 503 for %s (%s, err=%s)",
                 entry_id,
+                meta,
                 prebuf._last_error[-200:] if prebuf._last_error else "warming up",
             )
             return web.Response(status=503, text="TS prebuffer not ready yet")
+        _LOGGER.info("StreamTsView 200 started for %s (%s)", entry_id, meta)
         resp = web.StreamResponse(
             status=200,
             headers={

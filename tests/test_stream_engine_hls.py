@@ -402,6 +402,23 @@ class TestAdaptiveEngineAndYandex(unittest.TestCase):
                 resp_highest.text.index("/hls/fast/playlist.m3u8"),
             )
 
+            # HEAD + variant=plain omits CODECS and returns 200
+            head_master = await master_view.head(_req({"token": "t", "variant": "plain"}), "cam1")
+            self.assertEqual(head_master.status, 200)
+            resp_plain = await master_view.get(_req({"token": "t", "variant": "plain"}), "cam1")
+            self.assertNotIn("CODECS=", resp_plain.text)
+
+            # Extra diagnostic tier high720 serves segments cleanly
+            extra_ring = HlsSegmentRing(name="high720", source_url="y", window_size=4)
+            extra_ring.add_segment("seg_00001.ts", 1.0, b"ts720")
+            engine.extra_hls_rings = {"high720": extra_ring}
+            async def _ensure_extra(tier: str):
+                return engine.extra_hls_rings.get(tier)
+            engine.ensure_extra_hls_started = _ensure_extra
+            resp_720 = await var_view.get(_req(), "cam1", "high720")
+            self.assertEqual(resp_720.status, 200)
+            self.assertIn("seg_00001.ts", resp_720.text)
+
         asyncio.run(_scenario())
 
 

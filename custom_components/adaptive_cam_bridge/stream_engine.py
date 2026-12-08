@@ -240,6 +240,7 @@ class AdaptiveStreamEngine:
         self.fast_ts_prebuffer: TsGopPrebuffer | None = None
         self.fast_hls_ring: HlsSegmentRing | None = None
         self.high_hls_ring: HlsSegmentRing | None = None
+        self.extra_hls_rings: dict[str, HlsSegmentRing] = {}
         self.adaptive_hls_session = AdaptiveHlsSession(window_size=6)
         self.fast_display_size: tuple[int, int] = (1024, 576)
         self.snapshot_urls: list[str] = []
@@ -249,6 +250,8 @@ class AdaptiveStreamEngine:
         self._upgrade_task: asyncio.Task[None] | None = None
         self._high_hls_last_used: float = 0.0
         self._high_hls_idle_task: asyncio.Task[None] | None = None
+        self._extra_hls_last_used: dict[str, float] = {}
+        self._extra_hls_idle_tasks: dict[str, asyncio.Task[None]] = {}
 
     async def async_initialize(self) -> None:
         """Discover streams, probe codecs/latencies, rank tiers, and start prebuffers."""
@@ -268,6 +271,19 @@ class AdaptiveStreamEngine:
 
         self.profiles = self._assign_tiers(available)
         self._select_initial_tier()
+        for prof in self.profiles:
+            _LOGGER.info(
+                "Engine %s profile[%s]: %s %dx%d@%.1ffps v=%s a=%s(%s)",
+                self.entry_id,
+                prof.tier,
+                prof.name,
+                prof.width,
+                prof.height,
+                prof.fps,
+                prof.video_codec or "?",
+                prof.audio_codec or "none",
+                "audio" if prof.has_audio else "no-audio",
+            )
 
         if self.go2rtc.available:
             await self._sync_go2rtc_streams()
@@ -280,12 +296,17 @@ class AdaptiveStreamEngine:
             self._upgrade_task.cancel()
         if self._high_hls_idle_task and not self._high_hls_idle_task.done():
             self._high_hls_idle_task.cancel()
+        for task in self._extra_hls_idle_tasks.values():
+            if not task.done():
+                task.cancel()
         if self.fast_ts_prebuffer:
             await self.fast_ts_prebuffer.stop()
         if self.fast_hls_ring:
             await self.fast_hls_ring.stop()
         if self.high_hls_ring:
             await self.high_hls_ring.stop()
+        for ring in self.extra_hls_rings.values():
+            await ring.stop()
         if self.onvif_client:
             await self.onvif_client.close()
 
@@ -611,6 +632,47 @@ class AdaptiveStreamEngine:
                 has_audio=high.has_audio,
                 inject_silent_audio=yandex_aac and not high.has_audio,
             )
+            self.extra_hls_rings["high720"] = HlsSegmentRing(
+                name=f"{self.entry_id}_high720",
+                source_url=high.url,
+                ffmpeg_path=self.ffmpeg_path,
+                transcode_h264=True,
+                transcode_aac=need_aac,
+                max_height=720,
+                target_bitrate="1600k",
+                segment_time=1,
+                window_size=window,
+                has_audio=high.has_audio,
+                inject_silent_audio=yandex_aac and not high.has_audio,
+            )
+
+        if self.fastest_profile:
+            self.extra_hls_rings["raw_fast"] = HlsSegmentRing(
+                name=f"{self.entry_id}_raw_fast",
+                source_url=self.fastest_profile.url,
+                ffmpeg_path=self.ffmpeg_path,
+                transcode_h264=False,
+                transcode_aac=yandex_aac and self.fastest_profile.has_audio and not self.fastest_profile.is_aac,
+                max_height=720,
+                target_bitrate="900k",
+                segment_time=1,
+                window_size=window,
+                has_audio=self.fastest_profile.has_audio,
+                inject_silent_audio=yandex_aac and not self.fastest_profile.has_audio,
+            )
+            self.extra_hls_rings["legacy_fast"] = HlsSegmentRing(
+                name=f"{self.entry_id}_legacy_fast",
+                source_url=self.fastest_profile.url,
+                ffmpeg_path=self.ffmpeg_path,
+                transcode_h264=yandex_transcode and (not self.fastest_profile.is_h264 or not self.fastest_profile.has_audio),
+                transcode_aac=yandex_aac and self.fastest_profile.has_audio and not self.fastest_profile.is_aac,
+                max_height=720,
+                target_bitrate="900k",
+                segment_time=1,
+                window_size=window,
+                has_audio=self.fastest_profile.has_audio,
+                inject_silent_audio=yandex_aac and not self.fastest_profile.has_audio,
+            )
 
     async def ensure_high_hls_started(self, idle_timeout_sec: float = 45.0) -> None:
         """Start high-quality HLS ring on demand and stop it when idle."""
@@ -621,16 +683,33 @@ class AdaptiveStreamEngine:
             await self.high_hls_ring.start()
         if self._high_hls_idle_task is None or self._high_hls_idle_task.done():
             self._high_hls_idle_task = asyncio.create_task(
-                self._high_hls_idle_watchdog(idle_timeout_sec),
+                self._ring_idle_watchdog(self.high_hls_ring, lambda: self._high_hls_last_used, idle_timeout_sec),
                 name=f"acb_high_hls_idle_{self.entry_id}",
             )
 
-    async def _high_hls_idle_watchdog(self, idle_timeout_sec: float) -> None:
+    async def ensure_extra_hls_started(self, tier: str, idle_timeout_sec: float = 45.0) -> HlsSegmentRing | None:
+        """Start an optional diagnostic HLS ring on demand and stop it when idle."""
+        ring = self.extra_hls_rings.get(tier)
+        if ring is None:
+            return None
+        self._extra_hls_last_used[tier] = time.monotonic()
+        if not ring._running:
+            await ring.start()
+        task = self._extra_hls_idle_tasks.get(tier)
+        if task is None or task.done():
+            self._extra_hls_idle_tasks[tier] = asyncio.create_task(
+                self._ring_idle_watchdog(ring, lambda t=tier: self._extra_hls_last_used.get(t, 0.0), idle_timeout_sec),
+                name=f"acb_extra_hls_idle_{self.entry_id}_{tier}",
+            )
+        return ring
+
+    async def _ring_idle_watchdog(self, ring: HlsSegmentRing, last_used_fn, idle_timeout_sec: float) -> None:
         try:
-            while self.high_hls_ring and self.high_hls_ring._running:
+            while ring._running:
                 await asyncio.sleep(10.0)
-                if time.monotonic() - self._high_hls_last_used >= idle_timeout_sec:
-                    await self.high_hls_ring.stop()
+                if time.monotonic() - last_used_fn() >= idle_timeout_sec:
+                    _LOGGER.info("Stopping idle HLS ring %s after %.0fs", ring.name, idle_timeout_sec)
+                    await ring.stop()
                     return
         except asyncio.CancelledError:
             raise

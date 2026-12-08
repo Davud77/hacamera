@@ -45,6 +45,8 @@ def _build_av_ffmpeg_cmd(
     has_audio: bool,
     inject_silent_audio: bool,
     target_width: int | None = None,
+    audio_test_tone: bool = False,
+    audio_gain_db: float = 0.0,
 ) -> list[str]:
     """Build FFmpeg command with synchronized video/audio timestamps for HLS/MPEG-TS."""
     cmd = [
@@ -62,7 +64,9 @@ def _build_av_ffmpeg_cmd(
     if source_url.lower().startswith("rtsp://"):
         cmd.extend(["-rtsp_transport", "tcp"])
     cmd.extend(["-i", source_url])
-    if not has_audio and inject_silent_audio:
+    if audio_test_tone:
+        cmd.extend(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100"])
+    elif not has_audio and inject_silent_audio:
         cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"])
 
     if transcode_h264:
@@ -103,14 +107,35 @@ def _build_av_ffmpeg_cmd(
     else:
         cmd.extend(["-c:v", "copy"])
 
-    if not has_audio and inject_silent_audio:
+    if audio_test_tone:
+        cmd.extend(
+            [
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:a",
+                "aac",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-b:a",
+                "64k",
+                "-shortest",
+            ]
+        )
+    elif not has_audio and inject_silent_audio:
         cmd.extend(
             ["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "64k", "-shortest"]
         )
     elif not has_audio:
         cmd.append("-an")
     elif transcode_aac:
-        cmd.extend(["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "64k"])
+        af_parts = ["aresample=async=1:first_pts=0"]
+        if audio_gain_db > 0.0:
+            af_parts.append(f"volume={audio_gain_db:.1f}dB")
+        cmd.extend(["-map", "0:v:0", "-map", "0:a:0?", "-af", ",".join(af_parts), "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "64k"])
     else:
         cmd.extend(["-c:a", "copy"])
 
@@ -134,6 +159,8 @@ class HlsSegmentRing:
         has_audio: bool = True,
         inject_silent_audio: bool = False,
         target_width: int | None = None,
+        audio_test_tone: bool = False,
+        audio_gain_db: float = 0.0,
     ) -> None:
         self.name = name
         self.source_url = source_url
@@ -147,6 +174,8 @@ class HlsSegmentRing:
         self.window_size = max(3, window_size)
         self.has_audio = has_audio
         self.inject_silent_audio = inject_silent_audio
+        self.audio_test_tone = audio_test_tone
+        self.audio_gain_db = audio_gain_db
 
         self._segments: deque[HlsSegment] = deque(maxlen=self.window_size)
         self._segment_cache_order: deque[str] = deque(maxlen=max(20, self.window_size * 4))
@@ -179,6 +208,8 @@ class HlsSegmentRing:
             has_audio=self.has_audio,
             inject_silent_audio=self.inject_silent_audio,
             target_width=self.target_width,
+            audio_test_tone=self.audio_test_tone,
+            audio_gain_db=self.audio_gain_db,
         )
         cmd.extend(
             [
@@ -377,6 +408,8 @@ class TsGopPrebuffer:
         hls_ring: HlsSegmentRing | None = None,
         segment_time: float = 1.0,
         target_width: int | None = None,
+        audio_test_tone: bool = False,
+        audio_gain_db: float = 0.0,
     ) -> None:
         self.name = name
         self.source_url = source_url
@@ -388,6 +421,8 @@ class TsGopPrebuffer:
         self.target_bitrate = target_bitrate
         self.has_audio = has_audio
         self.inject_silent_audio = inject_silent_audio
+        self.audio_test_tone = audio_test_tone
+        self.audio_gain_db = audio_gain_db
         self.hls_ring = hls_ring
         self.segment_time = max(1.0, segment_time)
 
@@ -424,6 +459,8 @@ class TsGopPrebuffer:
             has_audio=self.has_audio,
             inject_silent_audio=self.inject_silent_audio,
             target_width=self.target_width,
+            audio_test_tone=self.audio_test_tone,
+            audio_gain_db=self.audio_gain_db,
         )
         cmd.extend(
             [

@@ -252,6 +252,7 @@ class AdaptiveStreamEngine:
         self._high_hls_idle_task: asyncio.Task[None] | None = None
         self._extra_hls_last_used: dict[str, float] = {}
         self._extra_hls_idle_tasks: dict[str, asyncio.Task[None]] = {}
+        self._audio_diag_task: asyncio.Task[None] | None = None
 
     async def async_initialize(self) -> None:
         """Discover streams, probe codecs/latencies, rank tiers, and start prebuffers."""
@@ -290,10 +291,17 @@ class AdaptiveStreamEngine:
 
         if self.config.get(CONF_PREBUFFER_ENABLED, True):
             await self._start_hls_prebuffers()
+            if self.highest_profile and self.highest_profile.has_audio:
+                self._audio_diag_task = asyncio.create_task(
+                    self._run_audio_diagnostic(self.highest_profile.url),
+                    name=f"acb_audio_diag_{self.entry_id}",
+                )
 
     async def async_shutdown(self) -> None:
         if self._upgrade_task and not self._upgrade_task.done():
             self._upgrade_task.cancel()
+        if self._audio_diag_task and not self._audio_diag_task.done():
+            self._audio_diag_task.cancel()
         if self._high_hls_idle_task and not self._high_hls_idle_task.done():
             self._high_hls_idle_task.cancel()
         for task in self._extra_hls_idle_tasks.values():
@@ -645,8 +653,37 @@ class AdaptiveStreamEngine:
                 has_audio=high.has_audio,
                 inject_silent_audio=yandex_aac and not high.has_audio,
             )
+            self.extra_hls_rings["high_boost"] = HlsSegmentRing(
+                name=f"{self.entry_id}_high_boost",
+                source_url=high.url,
+                ffmpeg_path=self.ffmpeg_path,
+                transcode_h264=True,
+                transcode_aac=need_aac,
+                max_height=720,
+                target_bitrate="1600k",
+                segment_time=1,
+                window_size=window,
+                has_audio=high.has_audio,
+                inject_silent_audio=yandex_aac and not high.has_audio,
+                audio_gain_db=20.0,
+            )
 
         if self.fastest_profile:
+            self.extra_hls_rings["audio_tone"] = HlsSegmentRing(
+                name=f"{self.entry_id}_audio_tone",
+                source_url=self.fastest_profile.url,
+                ffmpeg_path=self.ffmpeg_path,
+                transcode_h264=True,
+                transcode_aac=False,
+                max_height=576,
+                target_width=1024,
+                target_bitrate="900k",
+                segment_time=1,
+                window_size=window,
+                has_audio=False,
+                inject_silent_audio=False,
+                audio_test_tone=True,
+            )
             self.extra_hls_rings["raw_fast"] = HlsSegmentRing(
                 name=f"{self.entry_id}_raw_fast",
                 source_url=self.fastest_profile.url,
@@ -713,6 +750,42 @@ class AdaptiveStreamEngine:
                     return
         except asyncio.CancelledError:
             raise
+
+    async def _run_audio_diagnostic(self, source_url: str) -> None:
+        """Probe 3 seconds of camera audio via volumedetect to verify whether mic is silent."""
+        cmd = [self.ffmpeg_path, "-hide_banner"]
+        if source_url.lower().startswith("rtsp://"):
+            cmd.extend(["-rtsp_transport", "tcp"])
+        cmd.extend(["-i", source_url, "-t", "3", "-vn", "-af", "volumedetect", "-f", "null", "-"])
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, err_bytes = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+            text = (err_bytes or b"").decode("utf-8", errors="replace")
+            interesting = [
+                ln.strip()
+                for ln in text.splitlines()
+                if any(tok in ln for tok in ("Audio:", "mean_volume", "max_volume", "n_samples", "does not contain"))
+            ]
+            _LOGGER.info(
+                "Audio diagnostic for %s: %s",
+                self.entry_id,
+                " | ".join(interesting) if interesting else f"no audio metrics (tail={text[-200:]!r})",
+            )
+        except asyncio.CancelledError:
+            if proc and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
+        except Exception as err:
+            _LOGGER.warning("Audio diagnostic failed for %s: %s", self.entry_id, err)
+            if proc and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
 
     async def _fetch_http_with_auth(self, url: str) -> bytes | None:
         """Fetch an HTTP snapshot URL supporting both Basic and Digest authentication."""

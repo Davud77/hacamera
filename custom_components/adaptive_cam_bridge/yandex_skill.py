@@ -39,6 +39,8 @@ YANDEX_TEST_CAMERA_VARIANTS: tuple[tuple[str, str, str, str], ...] = (
     ("v4_high_720", "TEST 4 720p+Звук", "hls", "high720"),
     ("v5_master_plain", "TEST 5 Master NoCodecs", "master", "plain"),
     ("v6_legacy_fast", "TEST 6 Как v1.0.12", "hls", "legacy_fast"),
+    ("v7_audio_tone", "TEST 7 Сигнал 440Hz", "hls", "audio_tone"),
+    ("v8_high_boost", "TEST 8 720p +20dB", "hls", "high_boost"),
 )
 YANDEX_TEST_VARIANT_MAP: dict[str, tuple[str, str, str]] = {
     sfx: (label, kind, target) for sfx, label, kind, target in YANDEX_TEST_CAMERA_VARIANTS

@@ -219,7 +219,7 @@ class TestYandexDirectSkill(unittest.TestCase):
             self.assertIn("entry_abc123", devs_by_id)
             self.assertIn("entry_abc123:ir", devs_by_id)
             self.assertIn("entry_abc123:motion", devs_by_id)
-            for sfx in ("v1_fast_direct", "v2_raw_copy", "v3_high_1080", "v4_high_720", "v5_master_plain", "v6_legacy_fast"):
+            for sfx in ("v1_fast_direct", "v2_raw_copy", "v3_high_1080", "v4_high_720", "v5_master_plain", "v6_legacy_fast", "v7_audio_tone", "v8_high_boost"):
                 self.assertIn(f"entry_abc123:{sfx}", devs_by_id)
             self.assertEqual(devs_by_id["entry_abc123"]["type"], "devices.types.camera")
             self.assertEqual(devs_by_id["entry_abc123"]["capabilities"][0]["parameters"]["protocols"], ["hls"])

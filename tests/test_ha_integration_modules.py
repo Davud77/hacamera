@@ -31,6 +31,17 @@ class TestHaIntegrationModules(unittest.TestCase):
         inst = config_flow.AdaptiveCamBridgeConfigFlow.async_get_options_flow(object())
         self.assertIsInstance(inst, flow_cls)
 
+    def test_http_views_do_not_conflict_with_aiohttp_cors(self) -> None:
+        # HA's allow_cors registers OPTIONS automatically when cors_allowed_origins is configured
+        for view_cls in (
+            yandex_bridge.YandexMasterPlaylistView,
+            yandex_bridge.HlsVariantPlaylistView,
+            yandex_bridge.HlsSegmentView,
+            yandex_bridge.StreamTsView,
+            yandex_bridge.AdaptiveSnapshotView,
+        ):
+            self.assertFalse(hasattr(view_cls, "options"))
+
 
 if __name__ == "__main__":
     unittest.main()

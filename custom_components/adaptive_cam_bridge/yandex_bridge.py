@@ -135,9 +135,6 @@ class _BaseBridgeView(HomeAssistantViewBase):
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
 
-    async def options(self, request: web.Request, **kwargs: Any) -> web.Response:
-        return web.Response(status=204, headers=CORS_HEADERS)
-
     def _authorized(self, request: web.Request, entry_id: str) -> bool:
         if request.get("hass_user") is not None:
             return True

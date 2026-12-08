@@ -231,7 +231,7 @@ class YandexMasterPlaylistView(_BaseBridgeView):
             await coord.engine.fast_hls_ring.wait_ready(timeout=2.0)
         if coord.engine.high_hls_ring and coord.engine.stream_mode != "fastest":
             await coord.engine.ensure_high_hls_started()
-            high_wait = 4.0 if coord.engine.stream_mode == "highest" else 2.5
+            high_wait = 4.0 if coord.engine.stream_mode == "highest" else 3.5
             await coord.engine.high_hls_ring.wait_ready(timeout=high_wait)
 
         fast_res = coord.engine.fast_display_size
@@ -266,7 +266,7 @@ class YandexMasterPlaylistView(_BaseBridgeView):
             highest_first=highest_first,
             include_codecs=include_codecs,
         )
-        _LOGGER.info(
+        _LOGGER.debug(
             "Served %s master.m3u8 for %s (%s, variant=%s, mode=%s, fast=%s, high=%s, fast_ready=%s, high_ready=%s)",
             getattr(request, "method", "GET"),
             entry_id,
@@ -364,7 +364,7 @@ class HlsVariantPlaylistView(_BaseBridgeView):
 
         segs = list(ring._segments)
         seg_summary = f"{segs[0].name}..{segs[-1].name}" if segs else "none"
-        _LOGGER.info(
+        _LOGGER.debug(
             "Served %s hls/%s/playlist.m3u8 for %s (seq=%d, segs=%d [%s], %s)",
             getattr(request, "method", "GET"),
             tier,
@@ -420,7 +420,7 @@ class HlsSegmentView(_BaseBridgeView):
             _LOGGER.warning("404 segment %s/%s expired/missing (%s)", tier, segment, meta)
             return web.Response(status=404, text="Segment expired or missing")
 
-        _LOGGER.info(
+        _LOGGER.debug(
             "Served %s segment %s/%s for %s (%d bytes, %s)",
             getattr(request, "method", "GET"),
             tier,

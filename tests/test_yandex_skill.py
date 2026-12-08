@@ -215,12 +215,11 @@ class TestYandexDirectSkill(unittest.TestCase):
             dev_json = _read_json(dev_resp)
             self.assertEqual(dev_json["request_id"], "req-1")
             devs = dev_json["payload"]["devices"]
+            self.assertEqual(len(devs), 3)
             devs_by_id = {d["id"]: d for d in devs}
             self.assertIn("entry_abc123", devs_by_id)
             self.assertIn("entry_abc123:ir", devs_by_id)
             self.assertIn("entry_abc123:motion", devs_by_id)
-            for sfx in ("v1_fast_direct", "v2_raw_copy", "v3_high_1080", "v4_high_720", "v5_master_plain", "v6_legacy_fast", "v7_audio_tone", "v8_high_boost"):
-                self.assertIn(f"entry_abc123:{sfx}", devs_by_id)
             self.assertEqual(devs_by_id["entry_abc123"]["type"], "devices.types.camera")
             self.assertEqual(devs_by_id["entry_abc123"]["capabilities"][0]["parameters"]["protocols"], ["hls"])
 

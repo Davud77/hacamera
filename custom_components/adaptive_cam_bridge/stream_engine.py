@@ -639,6 +639,7 @@ class AdaptiveStreamEngine:
                 window_size=window,
                 has_audio=high.has_audio,
                 inject_silent_audio=yandex_aac and not high.has_audio,
+                audio_gain_db=12.0 if high.has_audio else 0.0,
             )
             self.extra_hls_rings["high720"] = HlsSegmentRing(
                 name=f"{self.entry_id}_high720",
@@ -652,6 +653,7 @@ class AdaptiveStreamEngine:
                 window_size=window,
                 has_audio=high.has_audio,
                 inject_silent_audio=yandex_aac and not high.has_audio,
+                audio_gain_db=12.0 if high.has_audio else 0.0,
             )
             self.extra_hls_rings["high_boost"] = HlsSegmentRing(
                 name=f"{self.entry_id}_high_boost",

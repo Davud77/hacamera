@@ -28,7 +28,7 @@ YANDEX_SKILL_CLIENT_ID = "adaptive-cam-bridge"
 TOKEN_TTL_SECONDS = 30 * 24 * 3600
 AUTH_CODE_TTL_SECONDS = 300
 STORAGE_KEY = f"{DOMAIN}.yandex_skill"
-ENABLE_YANDEX_TEST_VARIANTS = True
+ENABLE_YANDEX_TEST_VARIANTS = False
 
 # Diagnostic camera stream variants exposed alongside the main camera while testing
 # suffix -> (suffix label, delivery kind, target path/tier)
@@ -477,7 +477,7 @@ class YandexSkillDevicesView(_SkillViewBase):
                     "device_info": dev_info,
                 }
             )
-        _LOGGER.info("YandexSkill devices list req=%s count=%d ip=%s", req_id, len(devices), request.remote)
+        _LOGGER.debug("YandexSkill devices list req=%s count=%d ip=%s", req_id, len(devices), request.remote)
         return web.json_response(
             {
                 "request_id": req_id,
@@ -548,7 +548,7 @@ class YandexSkillActionView(_SkillViewBase):
         body = await request.json()
         origin = _external_https_origin(self.hass, request)
         signer: SignedStreamToken = _get_signer(self.hass)
-        _LOGGER.info("YandexSkill action req=%s ip=%s body=%s", req_id, request.remote, body)
+        _LOGGER.debug("YandexSkill action req=%s ip=%s body=%s", req_id, request.remote, body)
 
         devices_out: list[dict[str, Any]] = []
         for dev in body.get("payload", {}).get("devices", []):
@@ -608,7 +608,7 @@ class YandexSkillActionView(_SkillViewBase):
                             stream_path = f"{API_BASE_PATH}/{base_id}/hls/{target}/playlist.m3u8?token={stream_token}"
 
                     stream_url = f"{origin}{stream_path}"
-                    _LOGGER.info(
+                    _LOGGER.debug(
                         "YandexSkill get_stream dev=%s -> %s",
                         dev_id,
                         stream_url.split("token=")[0] + "token=***",

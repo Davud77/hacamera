@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 from aiohttp import web
 
 from .const import API_BASE_PATH, CONF_PASSWORD, CONF_YANDEX_ENABLED, DOMAIN
-from .yandex_bridge import HomeAssistantViewBase, SignedStreamToken, _get_coordinator
+from .yandex_bridge import HomeAssistantViewBase, SignedStreamToken, _get_coordinator, _get_signer
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -447,6 +447,7 @@ class YandexSkillDevicesView(_SkillViewBase):
                     "device_info": dev_info,
                 }
             )
+        _LOGGER.debug("YandexSkill devices list (%d entities)", len(devices))
         return web.json_response(
             {
                 "request_id": req_id,
@@ -515,9 +516,7 @@ class YandexSkillActionView(_SkillViewBase):
         req_id = request.headers.get("X-Request-Id", "")
         body = await request.json()
         origin = _external_https_origin(self.hass, request)
-        signer: SignedStreamToken = self.hass.data.get(DOMAIN, {}).get("token_signer") or SignedStreamToken(
-            get_skill_state(self.hass).signing_key
-        )
+        signer: SignedStreamToken = _get_signer(self.hass)
 
         devices_out: list[dict[str, Any]] = []
         for dev in body.get("payload", {}).get("devices", []):
@@ -549,6 +548,7 @@ class YandexSkillActionView(_SkillViewBase):
                         await coord.engine.fast_hls_ring.wait_ready(timeout=1.5)
                     stream_token = signer.sign(base_id, ttl_seconds=86400)
                     stream_url = f"{origin}{API_BASE_PATH}/{base_id}/yandex/master.m3u8?token={stream_token}"
+                    _LOGGER.debug("YandexSkill get_stream for %s -> %s", base_id, f"{origin}{API_BASE_PATH}/{base_id}/yandex/master.m3u8")
                     caps_out.append(
                         {
                             "type": ctype,

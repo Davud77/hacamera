@@ -7,12 +7,14 @@ import os
 import shutil
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 from tests.ha_stubs import install_stubs
 
 install_stubs()
 
+from custom_components.adaptive_cam_bridge.const import DOMAIN  # noqa: E402
 from custom_components.adaptive_cam_bridge.camera_profiles import StreamProfile  # noqa: E402
 from custom_components.adaptive_cam_bridge.const import (  # noqa: E402
     CONF_AUTO_QUALITY,
@@ -31,7 +33,9 @@ from custom_components.adaptive_cam_bridge.prebuffer import (  # noqa: E402
 )
 from custom_components.adaptive_cam_bridge.stream_engine import AdaptiveStreamEngine  # noqa: E402
 from custom_components.adaptive_cam_bridge.yandex_bridge import (  # noqa: E402
+    HlsVariantPlaylistView,
     SignedStreamToken,
+    YandexMasterPlaylistView,
     render_yandex_master_playlist,
 )
 
@@ -330,6 +334,75 @@ class TestAdaptiveEngineAndYandex(unittest.TestCase):
         )
         self.assertIn("RESOLUTION=1920x1080", master)
         self.assertIn("/hls/adaptive/playlist.m3u8?token=tok", master)
+
+        # Pushing enough high segments evicts the discontinuity item -> emits DISCONTINUITY-SEQUENCE:1
+        for i in range(2, 8):
+            high.add_segment(f"seg_{i:05d}.ts", 1.0, b"hi")
+            sess.sync(fast, high, stream_mode="auto")
+        pl3 = sess.render_playlist()
+        self.assertIn("#EXT-X-DISCONTINUITY-SEQUENCE:1", pl3)
+
+    def test_yandex_views_use_standard_abr_and_503_when_warming_up(self) -> None:
+        async def _scenario() -> None:
+            fast_ring = HlsSegmentRing(name="fast", source_url="x", window_size=4)
+            high_ring = HlsSegmentRing(name="high", source_url="y", window_size=4)
+
+            async def _noop() -> None:
+                return None
+
+            async def _not_ready(timeout: float = 0.0) -> bool:
+                return False
+
+            fast_ring.wait_ready = _not_ready  # type: ignore[method-assign]
+            high_ring.wait_ready = _not_ready  # type: ignore[method-assign]
+
+            engine = SimpleNamespace(
+                fastest_profile=StreamProfile(name="sub", url="rtsp://x/2", tier="fastest", video_codec="h264", width=704, height=576, has_audio=False),
+                highest_profile=StreamProfile(name="main", url="rtsp://x/1", tier="highest", video_codec="hevc", width=3200, height=1800, has_audio=True),
+                balanced_profile=None,
+                fast_hls_ring=fast_ring,
+                high_hls_ring=high_ring,
+                fast_display_size=(1024, 576),
+                stream_mode="auto",
+                adaptive_hls_session=AdaptiveHlsSession(),
+                ensure_high_hls_started=_noop,
+                notify_playback_started=lambda: None,
+            )
+            hass = SimpleNamespace(data={DOMAIN: {"coordinators": {"cam1": SimpleNamespace(engine=engine)}}})
+
+            def _req(query: dict[str, str] | None = None):
+                return SimpleNamespace(remote="127.0.0.1", query=query or {}, get=lambda _k, default=None: default)
+
+            # Empty rings must return 503 Retry-After (never an empty 200 OK playlist)
+            var_view = HlsVariantPlaylistView(hass)
+            resp_503 = await var_view.get(_req(), "cam1", "high")
+            self.assertEqual(resp_503.status, 503)
+            self.assertEqual(resp_503.headers.get("Retry-After"), "1")
+
+            resp_adap_503 = await var_view.get(_req(), "cam1", "adaptive")
+            self.assertEqual(resp_adap_503.status, 503)
+
+            # Master playlist in auto mode serves standard 2-variant ABR with 16:9 fast first
+            master_view = YandexMasterPlaylistView(hass)
+            resp_master = await master_view.get(_req({"token": "t"}), "cam1")
+            self.assertEqual(resp_master.status, 200)
+            self.assertIn("RESOLUTION=1024x576", resp_master.text)
+            self.assertIn("/hls/fast/playlist.m3u8?token=t", resp_master.text)
+            self.assertIn("/hls/high/playlist.m3u8?token=t", resp_master.text)
+            self.assertLess(
+                resp_master.text.index("/hls/fast/playlist.m3u8"),
+                resp_master.text.index("/hls/high/playlist.m3u8"),
+            )
+
+            # highest stream_mode puts 1080p high variant first
+            engine.stream_mode = "highest"
+            resp_highest = await master_view.get(_req({"token": "t"}), "cam1")
+            self.assertLess(
+                resp_highest.text.index("/hls/high/playlist.m3u8"),
+                resp_highest.text.index("/hls/fast/playlist.m3u8"),
+            )
+
+        asyncio.run(_scenario())
 
 
 if __name__ == "__main__":

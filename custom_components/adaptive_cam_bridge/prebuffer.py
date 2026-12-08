@@ -278,6 +278,8 @@ class HlsSegmentRing:
                     err_bytes = await self._proc.stderr.read()
                     if err_bytes:
                         self._last_error = err_bytes.decode("utf-8", errors="replace").strip()
+                        if self._running:
+                            _LOGGER.warning("HLS ring %s FFmpeg exited: %s", self.name, self._last_error[-400:])
             except asyncio.CancelledError:
                 raise
             except Exception as err:
@@ -601,6 +603,8 @@ class TsGopPrebuffer:
                     err_bytes = await self._proc.stderr.read()
                     if err_bytes:
                         self._last_error = err_bytes.decode("utf-8", errors="replace").strip()
+                        if self._running:
+                            _LOGGER.warning("TS prebuffer %s FFmpeg exited: %s", self.name, self._last_error[-400:])
             except asyncio.CancelledError:
                 raise
             except Exception as err:
@@ -632,16 +636,22 @@ class AdaptiveHlsSession:
         self._cache: deque[str] = deque(maxlen=self.window_size * 3)
         self._item_map: dict[str, bytes] = {}
         self._media_sequence: int = 0
+        self._discontinuity_sequence: int = 0
         self._counter: int = 0
         self._stage: str = "fast"
         self._seen: set[tuple[str, str]] = set()
         self._last_poll_ts: float = 0.0
+
+    @property
+    def has_segments(self) -> bool:
+        return len(self._items) > 0
 
     def reset(self) -> None:
         self._items.clear()
         self._cache.clear()
         self._item_map.clear()
         self._media_sequence = 0
+        self._discontinuity_sequence = 0
         self._counter = 0
         self._stage = "fast"
         self._seen.clear()
@@ -650,8 +660,10 @@ class AdaptiveHlsSession:
         self._counter += 1
         out_name = f"a_{self._counter:06d}_{tier[0]}.ts"
         if len(self._items) == self.window_size:
-            self._items.popleft()
+            evicted = self._items.popleft()
             self._media_sequence += 1
+            if evicted.discont:
+                self._discontinuity_sequence += 1
         if len(self._cache) == self._cache.maxlen:
             old = self._cache.popleft()
             self._item_map.pop(old, None)
@@ -712,6 +724,8 @@ class AdaptiveHlsSession:
             f"#EXT-X-MEDIA-SEQUENCE:{self._media_sequence}",
             "#EXT-X-INDEPENDENT-SEGMENTS",
         ]
+        if self._discontinuity_sequence > 0:
+            lines.append(f"#EXT-X-DISCONTINUITY-SEQUENCE:{self._discontinuity_sequence}")
         for it in self._items:
             if it.discont:
                 lines.append("#EXT-X-DISCONTINUITY")

@@ -65,13 +65,9 @@ def render_yandex_master_playlist(
     has_audio: bool = True,
     token: str = "",
     adaptive_mode: bool = False,
+    highest_first: bool = False,
 ) -> str:
-    """Render a Yandex Smart Home compatible ABR HLS master playlist.
-
-    When `adaptive_mode` is True, points to `/hls/adaptive/playlist.m3u8` which starts
-    instantaneously on the prebuffered fast preview and upgrades in-place via
-    `#EXT-X-DISCONTINUITY` to full 1080p + live camera audio without ABR stalls.
-    """
+    """Render a Yandex Smart Home compatible ABR HLS master playlist."""
     codecs_fast = 'avc1.4d401f,mp4a.40.2' if has_audio else 'avc1.4d401f'
     codecs_high = 'avc1.4d4028,mp4a.40.2' if has_audio else 'avc1.4d4028'
     q = f"?token={token}" if token else ""
@@ -90,22 +86,26 @@ def render_yandex_master_playlist(
             ]
         ) + "\n"
 
-    lines = [
-        "#EXTM3U",
-        "#EXT-X-VERSION:3",
-        "#EXT-X-INDEPENDENT-SEGMENTS",
+    fast_entry = [
         f'#EXT-X-STREAM-INF:BANDWIDTH=900000,AVERAGE-BANDWIDTH=750000,RESOLUTION={fast_res[0]}x{fast_res[1]},CODECS="{codecs_fast}"',
         f"{API_BASE_PATH}/{entry_id}/hls/fast/playlist.m3u8{q}",
     ]
+    high_entry: list[str] = []
     if high_res is not None:
         w = min(1920, max(320, high_res[0]))
         h = min(1080, max(240, high_res[1]))
-        lines.extend(
-            [
-                f'#EXT-X-STREAM-INF:BANDWIDTH=3200000,AVERAGE-BANDWIDTH=2600000,RESOLUTION={w}x{h},CODECS="{codecs_high}"',
-                f"{API_BASE_PATH}/{entry_id}/hls/high/playlist.m3u8{q}",
-            ]
-        )
+        high_entry = [
+            f'#EXT-X-STREAM-INF:BANDWIDTH=3200000,AVERAGE-BANDWIDTH=2600000,RESOLUTION={w}x{h},CODECS="{codecs_high}"',
+            f"{API_BASE_PATH}/{entry_id}/hls/high/playlist.m3u8{q}",
+        ]
+
+    lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-INDEPENDENT-SEGMENTS"]
+    if highest_first and high_entry:
+        lines.extend(high_entry)
+        lines.extend(fast_entry)
+    else:
+        lines.extend(fast_entry)
+        lines.extend(high_entry)
     return "\n".join(lines) + "\n"
 
 
@@ -117,7 +117,14 @@ def _get_coordinator(hass: HomeAssistant, entry_id: str) -> AdaptiveCamCoordinat
 def _get_signer(hass: HomeAssistant) -> SignedStreamToken:
     domain_data = hass.data.setdefault(DOMAIN, {})
     if "token_signer" not in domain_data:
-        domain_data["token_signer"] = SignedStreamToken()
+        secret: bytes | None = None
+        try:
+            from .yandex_skill import get_skill_state
+
+            secret = get_skill_state(hass).signing_key
+        except Exception:
+            secret = None
+        domain_data["token_signer"] = SignedStreamToken(secret)
     return domain_data["token_signer"]
 
 
@@ -171,6 +178,7 @@ class YandexMasterPlaylistView(_BaseBridgeView):
 
     async def get(self, request: web.Request, entry_id: str) -> web.Response:
         if not self._authorized(request, entry_id):
+            _LOGGER.warning("Unauthorized master.m3u8 request for %s from %s", entry_id, request.remote)
             return web.Response(status=401, text="Unauthorized")
         coord = _get_coordinator(self.hass, entry_id)
         if not coord:
@@ -182,11 +190,13 @@ class YandexMasterPlaylistView(_BaseBridgeView):
             await coord.engine.fast_hls_ring.wait_ready(timeout=2.0)
         if coord.engine.high_hls_ring:
             await coord.engine.ensure_high_hls_started()
+            if coord.engine.stream_mode == "highest":
+                await coord.engine.high_hls_ring.wait_ready(timeout=4.0)
 
         fast_res = coord.engine.fast_display_size
         high_res = (
             (min(1920, high.width or 1920), min(1080, high.height or 1080))
-            if high and high is not fast and coord.engine.high_hls_ring is not None
+            if high and high is not fast and coord.engine.high_hls_ring is not None and coord.engine.stream_mode != "fastest"
             else None
         )
         has_audio = bool(
@@ -198,14 +208,24 @@ class YandexMasterPlaylistView(_BaseBridgeView):
             )
         )
         token = request.query.get("token", "")
-        use_adaptive = bool(coord.engine.high_hls_ring is not None and coord.engine.stream_mode != "fastest")
+        highest_first = bool(coord.engine.stream_mode == "highest" and high_res is not None)
         playlist = render_yandex_master_playlist(
             entry_id=entry_id,
             fast_res=fast_res,
             high_res=high_res,
             has_audio=has_audio,
             token=token,
-            adaptive_mode=use_adaptive,
+            adaptive_mode=False,
+            highest_first=highest_first,
+        )
+        _LOGGER.debug(
+            "Served master.m3u8 for %s (mode=%s, fast=%s, high=%s, fast_ready=%s, high_ready=%s)",
+            entry_id,
+            coord.engine.stream_mode,
+            fast_res,
+            high_res,
+            coord.engine.fast_hls_ring.is_ready if coord.engine.fast_hls_ring else False,
+            coord.engine.high_hls_ring.is_ready if coord.engine.high_hls_ring else False,
         )
         coord.engine.notify_playback_started()
         return web.Response(
@@ -221,6 +241,7 @@ class HlsVariantPlaylistView(_BaseBridgeView):
 
     async def get(self, request: web.Request, entry_id: str, tier: str) -> web.Response:
         if not self._authorized(request, entry_id):
+            _LOGGER.warning("Unauthorized hls/%s/playlist.m3u8 for %s", tier, entry_id)
             return web.Response(status=401, text="Unauthorized")
         coord = _get_coordinator(self.hass, entry_id)
         if not coord:
@@ -240,6 +261,13 @@ class HlsVariantPlaylistView(_BaseBridgeView):
                 coord.engine.high_hls_ring,
                 stream_mode=coord.engine.stream_mode,
             )
+            if not coord.engine.adaptive_hls_session.has_segments:
+                _LOGGER.warning("HLS adaptive playlist empty for %s, returning 503", entry_id)
+                return web.Response(
+                    status=503,
+                    text="HLS adaptive stream warming up",
+                    headers={**CORS_HEADERS, "Retry-After": "1"},
+                )
             playlist = coord.engine.adaptive_hls_session.render_playlist(suffix=suffix)
             return web.Response(
                 text=playlist,
@@ -250,14 +278,28 @@ class HlsVariantPlaylistView(_BaseBridgeView):
         if tier == "high" and coord.engine.high_hls_ring is not None:
             await coord.engine.ensure_high_hls_started()
             ring = coord.engine.high_hls_ring
+            wait_sec = 4.0
         else:
             ring = coord.engine.fast_hls_ring
+            wait_sec = 2.5
         if ring is None:
             ring = coord.engine.fast_hls_ring
         if ring is None:
             return web.Response(status=503, text="HLS prebuffer disabled")
 
-        await ring.wait_ready(timeout=2.5)
+        await ring.wait_ready(timeout=wait_sec)
+        if not ring.is_ready:
+            _LOGGER.warning(
+                "HLS %s playlist empty for %s (err=%s), returning 503",
+                tier,
+                entry_id,
+                ring.last_error[-200:] if ring.last_error else "warming up",
+            )
+            return web.Response(
+                status=503,
+                text="HLS stream warming up",
+                headers={**CORS_HEADERS, "Retry-After": "1"},
+            )
         # Append token via query on each segment if external client uses signed token
         playlist = ring.render_playlist()
         if suffix:
@@ -267,6 +309,7 @@ class HlsVariantPlaylistView(_BaseBridgeView):
             ]
             playlist = "\n".join(lines) + "\n"
 
+        _LOGGER.debug("Served hls/%s/playlist.m3u8 for %s (%d segs)", tier, entry_id, len(ring._segments))
         return web.Response(
             text=playlist,
             content_type="application/vnd.apple.mpegurl",
@@ -332,6 +375,11 @@ class StreamTsView(_BaseBridgeView):
             return web.Response(status=503, text="TS prebuffer disabled")
 
         if not await prebuf.wait_ready(timeout=6.0):
+            _LOGGER.warning(
+                "StreamTsView 503 for %s (prebuffer not ready, err=%s)",
+                entry_id,
+                prebuf._last_error[-200:] if prebuf._last_error else "warming up",
+            )
             return web.Response(status=503, text="TS prebuffer not ready yet")
         resp = web.StreamResponse(
             status=200,

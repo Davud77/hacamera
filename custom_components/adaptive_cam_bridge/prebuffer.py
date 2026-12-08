@@ -87,7 +87,7 @@ class HlsSegmentRing:
             cmd.extend(["-rtsp_transport", "tcp"])
         cmd.extend(["-i", self.source_url])
         if not self.has_audio and self.inject_silent_audio:
-            cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono"])
+            cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"])
 
         if self.transcode_h264:
             cmd.extend(
@@ -122,11 +122,11 @@ class HlsSegmentRing:
             cmd.extend(["-c:v", "copy"])
 
         if not self.has_audio and self.inject_silent_audio:
-            cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-ar", "16000", "-ac", "1", "-b:a", "32k", "-shortest"])
+            cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "64k", "-shortest"])
         elif not self.has_audio:
             cmd.append("-an")
         elif self.transcode_aac:
-            cmd.extend(["-c:a", "aac", "-ar", "16000", "-ac", "1", "-b:a", "48k"])
+            cmd.extend(["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "64k"])
         else:
             cmd.extend(["-c:a", "copy"])
 
@@ -354,7 +354,7 @@ class TsGopPrebuffer:
             cmd.extend(["-rtsp_transport", "tcp"])
         cmd.extend(["-i", self.source_url])
         if not self.has_audio and self.inject_silent_audio:
-            cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono"])
+            cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"])
 
         if self.transcode_h264:
             cmd.extend(
@@ -389,11 +389,11 @@ class TsGopPrebuffer:
             cmd.extend(["-c:v", "copy"])
 
         if not self.has_audio and self.inject_silent_audio:
-            cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-ar", "16000", "-ac", "1", "-b:a", "32k", "-shortest"])
+            cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "64k", "-shortest"])
         elif not self.has_audio:
             cmd.append("-an")
         elif self.transcode_aac:
-            cmd.extend(["-c:a", "aac", "-ar", "16000", "-ac", "1", "-b:a", "48k"])
+            cmd.extend(["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "64k"])
         else:
             cmd.extend(["-c:a", "copy"])
 

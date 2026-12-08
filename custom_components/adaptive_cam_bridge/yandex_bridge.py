@@ -64,15 +64,31 @@ def render_yandex_master_playlist(
     high_res: tuple[int, int] | None = (1920, 1080),
     has_audio: bool = True,
     token: str = "",
+    adaptive_mode: bool = False,
 ) -> str:
     """Render a Yandex Smart Home compatible ABR HLS master playlist.
 
-    The fast, low-bitrate H.264+AAC variant is placed FIRST so Yandex starts playback
-    instantaneously (well under the 4s timeout), then upgrades via ABR to high_res.
+    When `adaptive_mode` is True, points to `/hls/adaptive/playlist.m3u8` which starts
+    instantaneously on the prebuffered fast preview and upgrades in-place via
+    `#EXT-X-DISCONTINUITY` to full 1080p + live camera audio without ABR stalls.
     """
     codecs_fast = 'avc1.4d401f,mp4a.40.2' if has_audio else 'avc1.4d401f'
-    codecs_high = 'avc1.640028,mp4a.40.2' if has_audio else 'avc1.640028'
+    codecs_high = 'avc1.4d4028,mp4a.40.2' if has_audio else 'avc1.4d4028'
     q = f"?token={token}" if token else ""
+
+    if adaptive_mode:
+        target_res = high_res or fast_res
+        w = min(1920, max(320, target_res[0]))
+        h = min(1080, max(240, target_res[1]))
+        return "\n".join(
+            [
+                "#EXTM3U",
+                "#EXT-X-VERSION:3",
+                "#EXT-X-INDEPENDENT-SEGMENTS",
+                f'#EXT-X-STREAM-INF:BANDWIDTH=2800000,AVERAGE-BANDWIDTH=1800000,RESOLUTION={w}x{h},CODECS="{codecs_high}"',
+                f"{API_BASE_PATH}/{entry_id}/hls/adaptive/playlist.m3u8{q}",
+            ]
+        ) + "\n"
 
     lines = [
         "#EXTM3U",
@@ -167,11 +183,7 @@ class YandexMasterPlaylistView(_BaseBridgeView):
         if coord.engine.high_hls_ring:
             await coord.engine.ensure_high_hls_started()
 
-        fast_res = (
-            (fast.width or 1280, fast.height or 720)
-            if fast
-            else (1280, 720)
-        )
+        fast_res = coord.engine.fast_display_size
         high_res = (
             (min(1920, high.width or 1920), min(1080, high.height or 1080))
             if high and high is not fast and coord.engine.high_hls_ring is not None
@@ -186,12 +198,14 @@ class YandexMasterPlaylistView(_BaseBridgeView):
             )
         )
         token = request.query.get("token", "")
+        use_adaptive = bool(coord.engine.high_hls_ring is not None and coord.engine.stream_mode != "fastest")
         playlist = render_yandex_master_playlist(
             entry_id=entry_id,
             fast_res=fast_res,
             high_res=high_res,
             has_audio=has_audio,
             token=token,
+            adaptive_mode=use_adaptive,
         )
         coord.engine.notify_playback_started()
         return web.Response(
@@ -212,6 +226,27 @@ class HlsVariantPlaylistView(_BaseBridgeView):
         if not coord:
             return web.Response(status=404, text="Camera entry not found")
 
+        token = request.query.get("token", "")
+        suffix = f"?token={token}" if token else ""
+        if tier == "adaptive":
+            if coord.engine.high_hls_ring is not None and coord.engine.stream_mode != "fastest":
+                await coord.engine.ensure_high_hls_started()
+            if coord.engine.fast_hls_ring is not None:
+                await coord.engine.fast_hls_ring.wait_ready(timeout=2.0)
+            elif coord.engine.high_hls_ring is not None:
+                await coord.engine.high_hls_ring.wait_ready(timeout=4.0)
+            coord.engine.adaptive_hls_session.sync(
+                coord.engine.fast_hls_ring,
+                coord.engine.high_hls_ring,
+                stream_mode=coord.engine.stream_mode,
+            )
+            playlist = coord.engine.adaptive_hls_session.render_playlist(suffix=suffix)
+            return web.Response(
+                text=playlist,
+                content_type="application/vnd.apple.mpegurl",
+                headers={**CORS_HEADERS, "Cache-Control": "no-cache, no-store"},
+            )
+
         if tier == "high" and coord.engine.high_hls_ring is not None:
             await coord.engine.ensure_high_hls_started()
             ring = coord.engine.high_hls_ring
@@ -223,8 +258,6 @@ class HlsVariantPlaylistView(_BaseBridgeView):
             return web.Response(status=503, text="HLS prebuffer disabled")
 
         await ring.wait_ready(timeout=2.5)
-        token = request.query.get("token", "")
-        suffix = f"?token={token}" if token else ""
         # Append token via query on each segment if external client uses signed token
         playlist = ring.render_playlist()
         if suffix:
@@ -251,6 +284,16 @@ class HlsSegmentView(_BaseBridgeView):
         coord = _get_coordinator(self.hass, entry_id)
         if not coord:
             return web.Response(status=404, text="Camera entry not found")
+
+        if tier == "adaptive":
+            data = coord.engine.adaptive_hls_session.get_segment(segment)
+            if data is None:
+                return web.Response(status=404, text="Adaptive segment expired or missing")
+            return web.Response(
+                body=data,
+                content_type="video/mp2t",
+                headers={**CORS_HEADERS, "Cache-Control": "max-age=10"},
+            )
 
         if tier == "high" and coord.engine.high_hls_ring is not None:
             await coord.engine.ensure_high_hls_started()

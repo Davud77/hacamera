@@ -393,6 +393,10 @@ class YandexSkillDevicesView(_SkillViewBase):
         for entry_id, coord in coords.items():
             if not coord.config.get(CONF_YANDEX_ENABLED, True):
                 continue
+            dev_info = {
+                "manufacturer": "Adaptive Cam Bridge",
+                "model": "Tiandy / Multi-Stream Bridge",
+            }
             devices.append(
                 {
                     "id": entry_id,
@@ -406,10 +410,41 @@ class YandexSkillDevicesView(_SkillViewBase):
                             "parameters": {"protocols": ["hls"]},
                         }
                     ],
-                    "device_info": {
-                        "manufacturer": "Adaptive Cam Bridge",
-                        "model": "Tiandy / Multi-Stream Bridge",
-                    },
+                    "device_info": dev_info,
+                }
+            )
+            devices.append(
+                {
+                    "id": f"{entry_id}:ir",
+                    "name": f"Ночная подсветка {coord.camera_name}",
+                    "type": "devices.types.switch",
+                    "capabilities": [
+                        {
+                            "type": "devices.capabilities.on_off",
+                            "retrievable": True,
+                            "reportable": False,
+                        }
+                    ],
+                    "device_info": dev_info,
+                }
+            )
+            devices.append(
+                {
+                    "id": f"{entry_id}:motion",
+                    "name": f"Датчик движения {coord.camera_name}",
+                    "type": "devices.types.sensor.motion",
+                    "properties": [
+                        {
+                            "type": "devices.properties.event",
+                            "retrievable": True,
+                            "reportable": False,
+                            "parameters": {
+                                "instance": "motion",
+                                "events": [{"value": "detected"}, {"value": "not_detected"}],
+                            },
+                        }
+                    ],
+                    "device_info": dev_info,
                 }
             )
         return web.json_response(
@@ -433,9 +468,37 @@ class YandexSkillQueryView(_SkillViewBase):
         devices_out: list[dict[str, Any]] = []
         for item in body.get("devices", []):
             dev_id = str(item.get("id") or "")
-            coord = _get_coordinator(self.hass, dev_id)
+            base_id, suffix = (dev_id.split(":", 1) + [""])[:2]
+            coord = _get_coordinator(self.hass, base_id)
             if coord is None:
                 devices_out.append({"id": dev_id, "error_code": "DEVICE_NOT_FOUND"})
+            elif suffix == "ir":
+                devices_out.append(
+                    {
+                        "id": dev_id,
+                        "capabilities": [
+                            {
+                                "type": "devices.capabilities.on_off",
+                                "state": {"instance": "on", "value": bool(getattr(coord, "night_vision", False))},
+                            }
+                        ],
+                    }
+                )
+            elif suffix == "motion":
+                devices_out.append(
+                    {
+                        "id": dev_id,
+                        "properties": [
+                            {
+                                "type": "devices.properties.event",
+                                "state": {
+                                    "instance": "motion",
+                                    "value": "detected" if getattr(coord, "motion_detected", False) else "not_detected",
+                                },
+                            }
+                        ],
+                    }
+                )
             else:
                 devices_out.append({"id": dev_id, "capabilities": []})
         return web.json_response({"request_id": req_id, "payload": {"devices": devices_out}})
@@ -459,14 +522,15 @@ class YandexSkillActionView(_SkillViewBase):
         devices_out: list[dict[str, Any]] = []
         for dev in body.get("payload", {}).get("devices", []):
             dev_id = str(dev.get("id") or "")
-            coord = _get_coordinator(self.hass, dev_id)
+            base_id, suffix = (dev_id.split(":", 1) + [""])[:2]
+            coord = _get_coordinator(self.hass, base_id)
             caps_out: list[dict[str, Any]] = []
 
             for cap in dev.get("capabilities", []):
                 ctype = cap.get("type")
                 cstate = cap.get("state", {})
                 inst = cstate.get("instance")
-                if ctype == "devices.capabilities.video_stream" and inst == "get_stream":
+                if ctype == "devices.capabilities.video_stream" and inst == "get_stream" and not suffix:
                     if coord is None:
                         caps_out.append(
                             {
@@ -479,16 +543,42 @@ class YandexSkillActionView(_SkillViewBase):
                         )
                         continue
                     coord.engine.notify_playback_started()
+                    if hasattr(coord.engine, "ensure_high_hls_started"):
+                        await coord.engine.ensure_high_hls_started()
                     if coord.engine.fast_hls_ring:
                         await coord.engine.fast_hls_ring.wait_ready(timeout=1.5)
-                    stream_token = signer.sign(dev_id, ttl_seconds=86400)
-                    stream_url = f"{origin}{API_BASE_PATH}/{dev_id}/yandex/master.m3u8?token={stream_token}"
+                    stream_token = signer.sign(base_id, ttl_seconds=86400)
+                    stream_url = f"{origin}{API_BASE_PATH}/{base_id}/yandex/master.m3u8?token={stream_token}"
                     caps_out.append(
                         {
                             "type": ctype,
                             "state": {
                                 "instance": inst,
                                 "value": {"stream_url": stream_url, "protocol": "hls"},
+                                "action_result": {"status": "DONE"},
+                            },
+                        }
+                    )
+                elif ctype == "devices.capabilities.on_off" and inst == "on" and suffix == "ir":
+                    if coord is None:
+                        caps_out.append(
+                            {
+                                "type": ctype,
+                                "state": {
+                                    "instance": inst,
+                                    "action_result": {"status": "ERROR", "error_code": "DEVICE_NOT_FOUND"},
+                                },
+                            }
+                        )
+                        continue
+                    val = bool(cstate.get("value"))
+                    await coord.async_set_night_vision(val)
+                    caps_out.append(
+                        {
+                            "type": ctype,
+                            "state": {
+                                "instance": inst,
+                                "value": val,
                                 "action_result": {"status": "DONE"},
                             },
                         }

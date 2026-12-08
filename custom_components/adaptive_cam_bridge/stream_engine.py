@@ -62,7 +62,7 @@ from .const import (
     STREAM_MODE_HIGHEST,
 )
 from .onvif_client import AsyncOnvifClient
-from .prebuffer import HlsSegmentRing, TsGopPrebuffer
+from .prebuffer import AdaptiveHlsSession, HlsSegmentRing, TsGopPrebuffer
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -240,6 +240,8 @@ class AdaptiveStreamEngine:
         self.fast_ts_prebuffer: TsGopPrebuffer | None = None
         self.fast_hls_ring: HlsSegmentRing | None = None
         self.high_hls_ring: HlsSegmentRing | None = None
+        self.adaptive_hls_session = AdaptiveHlsSession(window_size=6)
+        self.fast_display_size: tuple[int, int] = (1024, 576)
         self.snapshot_urls: list[str] = []
         self.onvif_client: AsyncOnvifClient | None = None
         self._last_snapshot: bytes | None = None
@@ -538,10 +540,25 @@ class AdaptiveStreamEngine:
         )
 
         if self.fastest_profile:
+            fw = self.fastest_profile.width
+            fh = self.fastest_profile.height
+            high_wide = bool(high and high.width > 0 and high.height > 0 and (high.width / high.height) >= 1.6)
+            fast_anamorphic = fw > 0 and fh > 0 and (fw / fh) < 1.45
+            fast_target_w: int | None = None
+            fast_max_h = min(max_h, 720)
+            if fast_anamorphic and (high_wide or (fw == 704 and fh == 576)):
+                # Stretch PAL/NTSC D1 4:3/5:4 substreams (e.g. 704x576) to exact 16:9 square pixels
+                fast_target_w = 1024
+                fast_max_h = 576
+                self.fast_display_size = (1024, 576)
+            elif fw > 0 and fh > 0:
+                self.fast_display_size = (fw, fh)
+
             need_h264 = yandex_transcode and (
                 not self.fastest_profile.is_h264
                 or self.fastest_profile.height > max_h
                 or not self.fastest_profile.has_audio
+                or fast_target_w is not None
                 or (0 < self.fastest_profile.fps < 15)
             )
             need_aac = yandex_aac and self.fastest_profile.has_audio and not self.fastest_profile.is_aac
@@ -552,12 +569,13 @@ class AdaptiveStreamEngine:
                 ffmpeg_path=self.ffmpeg_path,
                 transcode_h264=need_h264,
                 transcode_aac=need_aac,
-                max_height=min(max_h, 720),
+                max_height=fast_max_h,
                 target_bitrate="900k",
                 segment_time=1,
                 window_size=window,
                 has_audio=self.fastest_profile.has_audio,
                 inject_silent_audio=yandex_aac and not self.fastest_profile.has_audio,
+                target_width=fast_target_w,
             )
             self.fast_ts_prebuffer = TsGopPrebuffer(
                 name=f"{self.entry_id}_fast",
@@ -565,12 +583,13 @@ class AdaptiveStreamEngine:
                 ffmpeg_path=self.ffmpeg_path,
                 transcode_h264=need_h264,
                 transcode_aac=need_aac,
-                max_height=min(max_h, 720),
+                max_height=fast_max_h,
                 target_bitrate="900k",
                 has_audio=self.fastest_profile.has_audio,
                 inject_silent_audio=yandex_aac and not self.fastest_profile.has_audio,
                 hls_ring=self.fast_hls_ring,
                 segment_time=1.0,
+                target_width=fast_target_w,
             )
             await self.fast_ts_prebuffer.start()
 

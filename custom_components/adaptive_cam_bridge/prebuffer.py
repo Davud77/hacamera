@@ -37,6 +37,7 @@ def _build_av_ffmpeg_cmd(
     segment_time: int,
     has_audio: bool,
     inject_silent_audio: bool,
+    target_width: int | None = None,
 ) -> list[str]:
     """Build FFmpeg command with synchronized video/audio timestamps for HLS/MPEG-TS."""
     cmd = [
@@ -59,6 +60,11 @@ def _build_av_ffmpeg_cmd(
 
     if transcode_h264:
         interval = max(1, int(segment_time))
+        vf_expr = (
+            f"scale={target_width}:{max_height},setsar=1"
+            if target_width and target_width > 0
+            else f"scale=-2:'min({max_height},ih)',setsar=1"
+        )
         cmd.extend(
             [
                 "-c:v",
@@ -78,7 +84,7 @@ def _build_av_ffmpeg_cmd(
                 "-force_key_frames",
                 f"expr:gte(t,n_forced*{interval})",
                 "-vf",
-                f"scale=-2:'min({max_height},ih)',setsar=1",
+                vf_expr,
                 "-b:v",
                 target_bitrate,
                 "-maxrate",
@@ -120,6 +126,7 @@ class HlsSegmentRing:
         window_size: int = 5,
         has_audio: bool = True,
         inject_silent_audio: bool = False,
+        target_width: int | None = None,
     ) -> None:
         self.name = name
         self.source_url = source_url
@@ -127,6 +134,7 @@ class HlsSegmentRing:
         self.transcode_h264 = transcode_h264
         self.transcode_aac = transcode_aac
         self.max_height = max_height
+        self.target_width = target_width
         self.target_bitrate = target_bitrate
         self.segment_time = max(1, segment_time)
         self.window_size = max(3, window_size)
@@ -162,6 +170,7 @@ class HlsSegmentRing:
             segment_time=self.segment_time,
             has_audio=self.has_audio,
             inject_silent_audio=self.inject_silent_audio,
+            target_width=self.target_width,
         )
         cmd.extend(
             [
@@ -338,6 +347,7 @@ class TsGopPrebuffer:
         inject_silent_audio: bool = True,
         hls_ring: HlsSegmentRing | None = None,
         segment_time: float = 1.0,
+        target_width: int | None = None,
     ) -> None:
         self.name = name
         self.source_url = source_url
@@ -345,6 +355,7 @@ class TsGopPrebuffer:
         self.transcode_h264 = transcode_h264
         self.transcode_aac = transcode_aac
         self.max_height = max_height
+        self.target_width = target_width
         self.target_bitrate = target_bitrate
         self.has_audio = has_audio
         self.inject_silent_audio = inject_silent_audio
@@ -383,6 +394,7 @@ class TsGopPrebuffer:
             segment_time=int(self.segment_time),
             has_audio=self.has_audio,
             inject_silent_audio=self.inject_silent_audio,
+            target_width=self.target_width,
         )
         cmd.extend(
             [
@@ -601,3 +613,111 @@ class TsGopPrebuffer:
 
             if self._running:
                 await asyncio.sleep(2.0)
+
+
+@dataclass(slots=True)
+class _AdaptiveSegItem:
+    name: str
+    duration: float
+    data: bytes
+    discont: bool = False
+
+
+class AdaptiveHlsSession:
+    """Single-playlist HLS stitcher: instant fast preview followed by 1080p+audio upgrade."""
+
+    def __init__(self, window_size: int = 6) -> None:
+        self.window_size = max(4, window_size)
+        self._items: deque[_AdaptiveSegItem] = deque(maxlen=self.window_size)
+        self._cache: deque[str] = deque(maxlen=self.window_size * 3)
+        self._item_map: dict[str, bytes] = {}
+        self._media_sequence: int = 0
+        self._counter: int = 0
+        self._stage: str = "fast"
+        self._seen: set[tuple[str, str]] = set()
+        self._last_poll_ts: float = 0.0
+
+    def reset(self) -> None:
+        self._items.clear()
+        self._cache.clear()
+        self._item_map.clear()
+        self._media_sequence = 0
+        self._counter = 0
+        self._stage = "fast"
+        self._seen.clear()
+
+    def _append_item(self, tier: str, src_name: str, duration: float, data: bytes, discont: bool) -> None:
+        self._counter += 1
+        out_name = f"a_{self._counter:06d}_{tier[0]}.ts"
+        if len(self._items) == self.window_size:
+            self._items.popleft()
+            self._media_sequence += 1
+        if len(self._cache) == self._cache.maxlen:
+            old = self._cache.popleft()
+            self._item_map.pop(old, None)
+        self._cache.append(out_name)
+        self._item_map[out_name] = data
+        self._items.append(_AdaptiveSegItem(name=out_name, duration=duration, data=data, discont=discont))
+        self._seen.add((tier, src_name))
+
+    def sync(
+        self,
+        fast_ring: HlsSegmentRing | None,
+        high_ring: HlsSegmentRing | None,
+        stream_mode: str = "auto",
+    ) -> None:
+        now = time.monotonic()
+        if self._last_poll_ts > 0 and now - self._last_poll_ts > 20.0:
+            self.reset()
+        self._last_poll_ts = now
+
+        can_high = high_ring is not None and len(high_ring._segments) >= 2
+        if stream_mode == "fastest":
+            target_stage = "fast"
+        elif stream_mode == "highest":
+            target_stage = "high" if can_high else "fast"
+        else:
+            target_stage = "high" if can_high else "fast"
+
+        switched = target_stage != self._stage
+        self._stage = target_stage
+
+        ring = high_ring if self._stage == "high" else fast_ring
+        if ring is None:
+            ring = fast_ring or high_ring
+        if ring is None:
+            return
+
+        segs = list(ring._segments)
+        if not segs:
+            return
+
+        # Seed only recent segments when starting or switching to keep playback tight on live edge
+        pending = [s for s in segs if (self._stage, s.name) not in self._seen]
+        if switched and len(pending) > 3:
+            for skipped in pending[:-3]:
+                self._seen.add((self._stage, skipped.name))
+            pending = pending[-3:]
+
+        for idx, seg in enumerate(pending):
+            discont = bool(switched and idx == 0 and len(self._items) > 0)
+            self._append_item(self._stage, seg.name, seg.duration, seg.data, discont)
+
+    def render_playlist(self, suffix: str = "") -> str:
+        target_dur = max([math.ceil(it.duration) for it in self._items], default=1)
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            f"#EXT-X-TARGETDURATION:{max(1, target_dur)}",
+            f"#EXT-X-MEDIA-SEQUENCE:{self._media_sequence}",
+            "#EXT-X-INDEPENDENT-SEGMENTS",
+        ]
+        for it in self._items:
+            if it.discont:
+                lines.append("#EXT-X-DISCONTINUITY")
+            lines.append(f"#EXTINF:{it.duration:.3f},")
+            lines.append(f"{it.name}{suffix}")
+        return "\n".join(lines) + "\n"
+
+    def get_segment(self, name: str) -> bytes | None:
+        return self._item_map.get(name)

@@ -75,6 +75,11 @@ class _DummyCoordinator:
         self.camera_name = name
         self.config = {"yandex_enabled": True, "password": "cam-secret"}
         self.engine = _DummyEngine()
+        self.night_vision = False
+        self.motion_detected = True
+
+    async def async_set_night_vision(self, enabled: bool) -> None:
+        self.night_vision = enabled
 
 
 def _read_json(resp) -> dict:
@@ -209,23 +214,52 @@ class TestYandexDirectSkill(unittest.TestCase):
             dev_json = _read_json(dev_resp)
             self.assertEqual(dev_json["request_id"], "req-1")
             devs = dev_json["payload"]["devices"]
-            self.assertEqual(len(devs), 1)
+            self.assertEqual(len(devs), 3)
             self.assertEqual(devs[0]["id"], "entry_abc123")
             self.assertEqual(devs[0]["type"], "devices.types.camera")
             self.assertEqual(devs[0]["capabilities"][0]["parameters"]["protocols"], ["hls"])
+            self.assertEqual(devs[1]["id"], "entry_abc123:ir")
+            self.assertEqual(devs[2]["id"], "entry_abc123:motion")
 
             # 5. POST /v1.0/user/devices/query
             q_resp = await YandexSkillQueryView(hass).post(
                 _DummyRequest(
                     method="POST",
                     headers=auth_headers,
-                    json_data={"devices": [{"id": "entry_abc123"}, {"id": "missing"}]},
+                    json_data={"devices": [{"id": "entry_abc123"}, {"id": "entry_abc123:ir"}, {"id": "entry_abc123:motion"}, {"id": "missing"}]},
                 )
             )
             self.assertEqual(q_resp.status, 200)
             q_json = _read_json(q_resp)
             self.assertEqual(q_json["payload"]["devices"][0]["id"], "entry_abc123")
-            self.assertEqual(q_json["payload"]["devices"][1]["error_code"], "DEVICE_NOT_FOUND")
+            self.assertFalse(q_json["payload"]["devices"][1]["capabilities"][0]["state"]["value"])
+            self.assertEqual(q_json["payload"]["devices"][2]["properties"][0]["state"]["value"], "detected")
+            self.assertEqual(q_json["payload"]["devices"][3]["error_code"], "DEVICE_NOT_FOUND")
+
+            # Toggle night vision IR
+            ir_resp = await YandexSkillActionView(hass).post(
+                _DummyRequest(
+                    method="POST",
+                    headers=auth_headers,
+                    json_data={
+                        "payload": {
+                            "devices": [
+                                {
+                                    "id": "entry_abc123:ir",
+                                    "capabilities": [
+                                        {
+                                            "type": "devices.capabilities.on_off",
+                                            "state": {"instance": "on", "value": True},
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    },
+                )
+            )
+            self.assertEqual(ir_resp.status, 200)
+            self.assertTrue(coord.night_vision)
 
             # 6. POST /v1.0/user/devices/action (get_stream)
             act_resp = await YandexSkillActionView(hass).post(

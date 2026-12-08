@@ -25,6 +25,7 @@ from custom_components.adaptive_cam_bridge.const import (  # noqa: E402
     STREAM_MODE_HIGHEST,
 )
 from custom_components.adaptive_cam_bridge.prebuffer import (  # noqa: E402
+    AdaptiveHlsSession,
     HlsSegmentRing,
     TsGopPrebuffer,
 )
@@ -295,6 +296,40 @@ class TestAdaptiveEngineAndYandex(unittest.TestCase):
             v_start = float(streams["video"]["start_time"])
             a_start = float(streams["audio"]["start_time"])
             self.assertLess(abs(v_start - a_start), 0.25)
+
+    def test_adaptive_hls_session_fast_to_high_discontinuity_upgrade(self) -> None:
+        fast = HlsSegmentRing(name="fast", source_url="x", window_size=4)
+        high = HlsSegmentRing(name="high", source_url="y", window_size=4)
+        fast.add_segment("seg_00010.ts", 1.0, b"fast1")
+        fast.add_segment("seg_00011.ts", 1.0, b"fast2")
+
+        sess = AdaptiveHlsSession(window_size=6)
+        sess.sync(fast, high, stream_mode="auto")
+        pl1 = sess.render_playlist(suffix="?token=tok")
+        self.assertIn("#EXT-X-MEDIA-SEQUENCE:0", pl1)
+        self.assertNotIn("#EXT-X-DISCONTINUITY", pl1)
+        self.assertIn("a_000001_f.ts?token=tok", pl1)
+        self.assertEqual(sess.get_segment("a_000001_f.ts"), b"fast1")
+
+        # High ring becomes ready -> must insert #EXT-X-DISCONTINUITY and keep monotonic sequence
+        high.add_segment("seg_00000.ts", 1.0, b"high1")
+        high.add_segment("seg_00001.ts", 1.0, b"high2")
+        sess.sync(fast, high, stream_mode="auto")
+        pl2 = sess.render_playlist(suffix="?token=tok")
+        self.assertIn("#EXT-X-DISCONTINUITY", pl2)
+        self.assertIn("a_000003_h.ts?token=tok", pl2)
+        self.assertEqual(sess.get_segment("a_000003_h.ts"), b"high1")
+
+        master = render_yandex_master_playlist(
+            entry_id="tiandy1",
+            fast_res=(1024, 576),
+            high_res=(1920, 1080),
+            has_audio=True,
+            token="tok",
+            adaptive_mode=True,
+        )
+        self.assertIn("RESOLUTION=1920x1080", master)
+        self.assertIn("/hls/adaptive/playlist.m3u8?token=tok", master)
 
 
 if __name__ == "__main__":

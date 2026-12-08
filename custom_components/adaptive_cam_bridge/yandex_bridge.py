@@ -118,6 +118,9 @@ def register_http_views(hass: HomeAssistant) -> None:
     hass.http.register_view(AdaptiveSnapshotView(hass))
     hass.http.register_view(AdaptiveStatusView(hass))
     hass.http.register_view(WebRtcOfferView(hass))
+    from .yandex_skill import register_yandex_skill_views
+
+    register_yandex_skill_views(hass)
     domain_data["views_registered"] = True
 
 
@@ -174,7 +177,14 @@ class YandexMasterPlaylistView(_BaseBridgeView):
             if high and high is not fast and coord.engine.high_hls_ring is not None
             else None
         )
-        has_audio = bool((fast and fast.has_audio) or (high and high.has_audio))
+        has_audio = bool(
+            (fast and fast.has_audio)
+            or (high and high.has_audio)
+            or (
+                coord.engine.fast_hls_ring
+                and (coord.engine.fast_hls_ring.has_audio or coord.engine.fast_hls_ring.inject_silent_audio)
+            )
+        )
         token = request.query.get("token", "")
         playlist = render_yandex_master_playlist(
             entry_id=entry_id,

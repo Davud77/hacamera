@@ -5,6 +5,7 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass
 import logging
+import math
 import os
 import tempfile
 import time
@@ -216,7 +217,7 @@ class HlsSegmentRing:
     def render_playlist(self, base_url_prefix: str = "") -> str:
         """Render a live HLS media playlist from in-memory segments."""
         segs = list(self._segments)
-        target_dur = max([int(round(s.duration)) for s in segs], default=self.segment_time)
+        target_dur = max([math.ceil(s.duration) for s in segs], default=self.segment_time)
         lines = [
             "#EXTM3U",
             "#EXT-X-VERSION:3",

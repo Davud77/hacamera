@@ -9,9 +9,10 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 import voluptuous as vol
 
-from .const import DOMAIN, FRONTEND_BASE_PATH, PLATFORMS, STREAM_MODES
+from .const import CONF_YANDEX_ENABLED, DOMAIN, FRONTEND_BASE_PATH, PLATFORMS, STREAM_MODES
 from .coordinator import AdaptiveCamCoordinator
 from .yandex_bridge import register_http_views
+from .yandex_skill import async_load_yandex_skill_state, async_publish_yandex_skill_notification
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -108,6 +109,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {}).setdefault("coordinators", {})[entry.entry_id] = coordinator
 
     await coordinator.async_start()
+    await async_load_yandex_skill_state(hass)
+    if merged_config.get(CONF_YANDEX_ENABLED, True) and not hass.data[DOMAIN].get("yandex_skill_notified"):
+        hass.data[DOMAIN]["yandex_skill_notified"] = True
+        await async_publish_yandex_skill_notification(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True

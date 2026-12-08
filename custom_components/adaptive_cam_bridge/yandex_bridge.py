@@ -227,10 +227,10 @@ class YandexMasterPlaylistView(_BaseBridgeView):
         high = coord.engine.highest_profile or coord.engine.balanced_profile
         if coord.engine.fast_hls_ring:
             await coord.engine.fast_hls_ring.wait_ready(timeout=2.0)
-        if coord.engine.high_hls_ring:
+        if coord.engine.high_hls_ring and coord.engine.stream_mode != "fastest":
             await coord.engine.ensure_high_hls_started()
-            if coord.engine.stream_mode == "highest":
-                await coord.engine.high_hls_ring.wait_ready(timeout=4.0)
+            high_wait = 4.0 if coord.engine.stream_mode == "highest" else 2.5
+            await coord.engine.high_hls_ring.wait_ready(timeout=high_wait)
 
         fast_res = coord.engine.fast_display_size
         high_res = (
@@ -249,7 +249,11 @@ class YandexMasterPlaylistView(_BaseBridgeView):
         token = request.query.get("token", "")
         variant = str(request.query.get("variant") or "")
         include_codecs = variant != "plain"
-        highest_first = bool(coord.engine.stream_mode == "highest" and high_res is not None)
+        high_ready = bool(coord.engine.high_hls_ring and coord.engine.high_hls_ring.is_ready)
+        highest_first = bool(
+            high_res is not None
+            and (coord.engine.stream_mode == "highest" or high_ready)
+        )
         playlist = render_yandex_master_playlist(
             entry_id=entry_id,
             fast_res=fast_res,

@@ -149,6 +149,7 @@ class HlsSegmentRing:
         self.inject_silent_audio = inject_silent_audio
 
         self._segments: deque[HlsSegment] = deque(maxlen=self.window_size)
+        self._segment_cache_order: deque[str] = deque(maxlen=max(20, self.window_size * 4))
         self._segment_map: dict[str, HlsSegment] = {}
         self._media_sequence: int = 0
         self._proc: asyncio.subprocess.Process | None = None
@@ -256,11 +257,14 @@ class HlsSegmentRing:
             return
         was_empty = len(self._segments) == 0
         if len(self._segments) == self.window_size:
-            evicted = self._segments.popleft()
-            self._segment_map.pop(evicted.name, None)
+            self._segments.popleft()
             self._media_sequence += 1
+        if len(self._segment_cache_order) == self._segment_cache_order.maxlen:
+            oldest_name = self._segment_cache_order.popleft()
+            self._segment_map.pop(oldest_name, None)
         seg = HlsSegment(name=name, duration=duration, data=data, created_at=time.monotonic())
         self._segments.append(seg)
+        self._segment_cache_order.append(name)
         self._segment_map[name] = seg
         self._ready_event.set()
         if was_empty:

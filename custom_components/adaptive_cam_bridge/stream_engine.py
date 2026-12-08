@@ -674,7 +674,7 @@ class AdaptiveStreamEngine:
                 inject_silent_audio=yandex_aac and not self.fastest_profile.has_audio,
             )
 
-    async def ensure_high_hls_started(self, idle_timeout_sec: float = 45.0) -> None:
+    async def ensure_high_hls_started(self, idle_timeout_sec: float = 90.0) -> None:
         """Start high-quality HLS ring on demand and stop it when idle."""
         if not self.high_hls_ring:
             return

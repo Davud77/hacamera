@@ -419,6 +419,19 @@ class TestAdaptiveEngineAndYandex(unittest.TestCase):
             self.assertEqual(resp_720.status, 200)
             self.assertIn("seg_00001.ts", resp_720.text)
 
+            # High ready in auto mode -> puts 1080p+live audio first in master.m3u8
+            engine.stream_mode = "auto"
+            for i in range(1, 8):
+                high_ring.add_segment(f"seg_{i:05d}.ts", 1.0, f"hi{i}".encode())
+            resp_auto_high = await master_view.get(_req({"token": "t"}), "cam1")
+            self.assertLess(
+                resp_auto_high.text.index("/hls/high/playlist.m3u8"),
+                resp_auto_high.text.index("/hls/fast/playlist.m3u8"),
+            )
+            # Evicted segment seg_00001.ts must stay cached in RAM ring to prevent iOS 404 stalls
+            self.assertNotIn("seg_00001.ts", high_ring.render_playlist())
+            self.assertEqual(high_ring.get_segment("seg_00001.ts"), b"hi1")
+
         asyncio.run(_scenario())
 
 

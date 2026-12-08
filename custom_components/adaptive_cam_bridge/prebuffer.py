@@ -309,6 +309,14 @@ class HlsSegmentRing:
 
     async def _run_loop(self) -> None:
         while self._running:
+            # Clear stale segments from any previous idle-stopped FFmpeg session
+            # so seg_00000.ts restarts cleanly with monotonic timestamps.
+            self._segments.clear()
+            self._segment_cache_order.clear()
+            self._segment_map.clear()
+            self._media_sequence = 0
+            self._ready_event.clear()
+
             self._tmpdir = await asyncio.to_thread(
                 tempfile.TemporaryDirectory, prefix=f"acb_hls_{self.name}_"
             )

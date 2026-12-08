@@ -88,13 +88,15 @@ def render_yandex_master_playlist(
             ]
         ) + "\n"
 
-    fast_attrs = f"BANDWIDTH=900000,AVERAGE-BANDWIDTH=750000,RESOLUTION={fast_res[0]}x{fast_res[1]}"
-    if include_codecs:
-        fast_attrs += f',CODECS="{codecs_fast}"'
-    fast_entry = [
-        f"#EXT-X-STREAM-INF:{fast_attrs}",
-        f"{API_BASE_PATH}/{entry_id}/hls/fast/playlist.m3u8{q}",
-    ]
+    fast_entry: list[str] = []
+    if not (highest_first and high_res is not None):
+        fast_attrs = f"BANDWIDTH=900000,AVERAGE-BANDWIDTH=750000,RESOLUTION={fast_res[0]}x{fast_res[1]}"
+        if include_codecs:
+            fast_attrs += f',CODECS="{codecs_fast}"'
+        fast_entry = [
+            f"#EXT-X-STREAM-INF:{fast_attrs}",
+            f"{API_BASE_PATH}/{entry_id}/hls/fast/playlist.m3u8{q}",
+        ]
     high_entry: list[str] = []
     if high_res is not None:
         w = min(1920, max(320, high_res[0]))
@@ -109,8 +111,8 @@ def render_yandex_master_playlist(
 
     lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-INDEPENDENT-SEGMENTS"]
     if highest_first and high_entry:
+        # Omit silent fast tier when high+audio is already selected/ready so AVPlayer cannot downgrade to silence
         lines.extend(high_entry)
-        lines.extend(fast_entry)
     else:
         lines.extend(fast_entry)
         lines.extend(high_entry)

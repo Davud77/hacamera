@@ -394,13 +394,11 @@ class TestAdaptiveEngineAndYandex(unittest.TestCase):
                 resp_master.text.index("/hls/high/playlist.m3u8"),
             )
 
-            # highest stream_mode puts 1080p high variant first
+            # highest stream_mode puts 1080p+live audio as sole variant (no silent downgrade)
             engine.stream_mode = "highest"
             resp_highest = await master_view.get(_req({"token": "t"}), "cam1")
-            self.assertLess(
-                resp_highest.text.index("/hls/high/playlist.m3u8"),
-                resp_highest.text.index("/hls/fast/playlist.m3u8"),
-            )
+            self.assertIn("/hls/high/playlist.m3u8", resp_highest.text)
+            self.assertNotIn("/hls/fast/playlist.m3u8", resp_highest.text)
 
             # HEAD + variant=plain omits CODECS and returns 200
             head_master = await master_view.head(_req({"token": "t", "variant": "plain"}), "cam1")
@@ -419,15 +417,13 @@ class TestAdaptiveEngineAndYandex(unittest.TestCase):
             self.assertEqual(resp_720.status, 200)
             self.assertIn("seg_00001.ts", resp_720.text)
 
-            # High ready in auto mode -> puts 1080p+live audio first in master.m3u8
+            # High ready in auto mode -> selects 1080p+live audio only in master.m3u8
             engine.stream_mode = "auto"
             for i in range(1, 8):
                 high_ring.add_segment(f"seg_{i:05d}.ts", 1.0, f"hi{i}".encode())
             resp_auto_high = await master_view.get(_req({"token": "t"}), "cam1")
-            self.assertLess(
-                resp_auto_high.text.index("/hls/high/playlist.m3u8"),
-                resp_auto_high.text.index("/hls/fast/playlist.m3u8"),
-            )
+            self.assertIn("/hls/high/playlist.m3u8", resp_auto_high.text)
+            self.assertNotIn("/hls/fast/playlist.m3u8", resp_auto_high.text)
             # Evicted segment seg_00001.ts must stay cached in RAM ring to prevent iOS 404 stalls
             self.assertNotIn("seg_00001.ts", high_ring.render_playlist())
             self.assertEqual(high_ring.get_segment("seg_00001.ts"), b"hi1")

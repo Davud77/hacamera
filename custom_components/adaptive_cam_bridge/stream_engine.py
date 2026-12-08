@@ -531,7 +531,12 @@ class AdaptiveStreamEngine:
         )
 
         if self.fastest_profile:
-            need_h264 = yandex_transcode and not self.fastest_profile.is_h264
+            need_h264 = yandex_transcode and (
+                not self.fastest_profile.is_h264
+                or self.fastest_profile.height > max_h
+                or not self.fastest_profile.has_audio
+                or (0 < self.fastest_profile.fps < 15)
+            )
             need_aac = yandex_aac and self.fastest_profile.has_audio and not self.fastest_profile.is_aac
             # Single-connection RAM-only MPEG-TS GOP prebuffer feeds both /stream.ts and fast_hls_ring
             self.fast_hls_ring = HlsSegmentRing(

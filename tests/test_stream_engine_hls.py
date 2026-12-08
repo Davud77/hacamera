@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
+import subprocess
+import tempfile
 import unittest
 
 from tests.ha_stubs import install_stubs
@@ -198,6 +201,100 @@ class TestAdaptiveEngineAndYandex(unittest.TestCase):
                 await ts_buf.stop()
 
         asyncio.run(_run())
+
+    @unittest.skipUnless(
+        os.path.exists(FFMPEG_BIN) and os.path.exists(FFPROBE_BIN),
+        "ffmpeg and ffprobe required for A/V sync test",
+    )
+    def test_ts_gop_prebuffer_av_sync_and_fmp4_compat(self) -> None:
+        """Silent-AAC injection on an offset 10fps stream must stay A/V-aligned for MSE/fMP4."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = os.path.join(tmpdir, "cam_offset.mkv")
+            subprocess.run(
+                [
+                    FFMPEG_BIN,
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=704x576:rate=10:duration=4",
+                    "-c:v",
+                    "libx264",
+                    "-g",
+                    "20",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-output_ts_offset",
+                    "50.0",
+                    src,
+                ],
+                check=True,
+            )
+
+            ts_buf = TsGopPrebuffer(
+                name="sync_check",
+                source_url=src,
+                ffmpeg_path=FFMPEG_BIN,
+                transcode_h264=True,
+                transcode_aac=False,
+                max_height=720,
+                target_bitrate="900k",
+                has_audio=False,
+                inject_silent_audio=True,
+                segment_time=1.0,
+            )
+            raw_ts = subprocess.check_output(ts_buf.build_ffmpeg_command())
+            ts_buf.feed_ts_bytes(raw_ts)
+            self.assertGreaterEqual(len(ts_buf._gops), 1)
+
+            ts_path = os.path.join(tmpdir, "out.ts")
+            fmp4_path = os.path.join(tmpdir, "out.mp4")
+            with open(ts_path, "wb") as f:
+                f.write(b"".join(ts_buf._gops) + bytes(ts_buf._current_gop))
+
+            subprocess.run(
+                [
+                    FFMPEG_BIN,
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    ts_path,
+                    "-c",
+                    "copy",
+                    "-bsf:a",
+                    "aac_adtstoasc",
+                    "-movflags",
+                    "frag_keyframe+empty_moov+default_base_moof",
+                    fmp4_path,
+                ],
+                check=True,
+            )
+            probe = json.loads(
+                subprocess.check_output(
+                    [
+                        FFPROBE_BIN,
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "stream=codec_type,codec_name,sample_aspect_ratio,start_time,duration",
+                        "-of",
+                        "json",
+                        fmp4_path,
+                    ]
+                )
+            )
+            streams = {s["codec_type"]: s for s in probe["streams"]}
+            self.assertIn("video", streams)
+            self.assertIn("audio", streams)
+            self.assertEqual(streams["video"]["codec_name"], "h264")
+            self.assertEqual(streams["video"]["sample_aspect_ratio"], "1:1")
+            self.assertEqual(streams["audio"]["codec_name"], "aac")
+            v_start = float(streams["video"]["start_time"])
+            a_start = float(streams["audio"]["start_time"])
+            self.assertLess(abs(v_start - a_start), 0.25)
 
 
 if __name__ == "__main__":

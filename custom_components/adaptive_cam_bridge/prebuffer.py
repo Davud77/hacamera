@@ -25,6 +25,84 @@ class HlsSegment:
     created_at: float
 
 
+def _build_av_ffmpeg_cmd(
+    *,
+    ffmpeg_path: str,
+    source_url: str,
+    transcode_h264: bool,
+    transcode_aac: bool,
+    max_height: int,
+    target_bitrate: str,
+    segment_time: int,
+    has_audio: bool,
+    inject_silent_audio: bool,
+) -> list[str]:
+    """Build FFmpeg command with synchronized video/audio timestamps for HLS/MPEG-TS."""
+    cmd = [
+        ffmpeg_path,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "+genpts+discardcorrupt",
+        "-flags",
+        "low_delay",
+        "-avoid_negative_ts",
+        "make_zero",
+    ]
+    if source_url.lower().startswith("rtsp://"):
+        cmd.extend(["-rtsp_transport", "tcp"])
+    cmd.extend(["-i", source_url])
+    if not has_audio and inject_silent_audio:
+        cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"])
+
+    if transcode_h264:
+        interval = max(1, int(segment_time))
+        cmd.extend(
+            [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-profile:v",
+                "main",
+                "-pix_fmt",
+                "yuv420p",
+                "-bf",
+                "0",
+                "-sc_threshold",
+                "0",
+                "-force_key_frames",
+                f"expr:gte(t,n_forced*{interval})",
+                "-vf",
+                f"scale=-2:'min({max_height},ih)',setsar=1",
+                "-b:v",
+                target_bitrate,
+                "-maxrate",
+                target_bitrate,
+                "-bufsize",
+                target_bitrate,
+            ]
+        )
+    else:
+        cmd.extend(["-c:v", "copy"])
+
+    if not has_audio and inject_silent_audio:
+        cmd.extend(
+            ["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "64k", "-shortest"]
+        )
+    elif not has_audio:
+        cmd.append("-an")
+    elif transcode_aac:
+        cmd.extend(["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "64k"])
+    else:
+        cmd.extend(["-c:a", "copy"])
+
+    return cmd
+
+
 class HlsSegmentRing:
     """Maintains an in-memory rolling window of HLS MPEG-TS segments via FFmpeg."""
 
@@ -73,63 +151,17 @@ class HlsSegmentRing:
         return self._last_error
 
     def build_ffmpeg_command(self, playlist_path: str, seg_pattern: str) -> list[str]:
-        cmd = [
-            self.ffmpeg_path,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "nobuffer+genpts+discardcorrupt",
-            "-flags",
-            "low_delay",
-        ]
-        if self.source_url.lower().startswith("rtsp://"):
-            cmd.extend(["-rtsp_transport", "tcp"])
-        cmd.extend(["-i", self.source_url])
-        if not self.has_audio and self.inject_silent_audio:
-            cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"])
-
-        if self.transcode_h264:
-            cmd.extend(
-                [
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "ultrafast",
-                    "-tune",
-                    "zerolatency",
-                    "-profile:v",
-                    "main",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-g",
-                    "25",
-                    "-keyint_min",
-                    "25",
-                    "-sc_threshold",
-                    "0",
-                    "-vf",
-                    f"scale=-2:'min({self.max_height},ih)'",
-                    "-b:v",
-                    self.target_bitrate,
-                    "-maxrate",
-                    self.target_bitrate,
-                    "-bufsize",
-                    self.target_bitrate,
-                ]
-            )
-        else:
-            cmd.extend(["-c:v", "copy"])
-
-        if not self.has_audio and self.inject_silent_audio:
-            cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "64k", "-shortest"])
-        elif not self.has_audio:
-            cmd.append("-an")
-        elif self.transcode_aac:
-            cmd.extend(["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "64k"])
-        else:
-            cmd.extend(["-c:a", "copy"])
-
+        cmd = _build_av_ffmpeg_cmd(
+            ffmpeg_path=self.ffmpeg_path,
+            source_url=self.source_url,
+            transcode_h264=self.transcode_h264,
+            transcode_aac=self.transcode_aac,
+            max_height=self.max_height,
+            target_bitrate=self.target_bitrate,
+            segment_time=self.segment_time,
+            has_audio=self.has_audio,
+            inject_silent_audio=self.inject_silent_audio,
+        )
         cmd.extend(
             [
                 "-f",
@@ -328,7 +360,7 @@ class TsGopPrebuffer:
         self._last_pmt: bytes = b""
         self._pmt_pid: int | None = None
         self._seen_video_keyframe: bool = False
-        self._gops: deque[bytes] = deque(maxlen=5)
+        self._gops: deque[bytes] = deque(maxlen=3)
         self._current_gop = bytearray()
         self._seg_buf = bytearray()
         self._seg_start_ts: float = 0.0
@@ -340,64 +372,30 @@ class TsGopPrebuffer:
         return len(self._gops) > 0
 
     def build_ffmpeg_command(self) -> list[str]:
-        cmd = [
-            self.ffmpeg_path,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "nobuffer+genpts+discardcorrupt",
-            "-flags",
-            "low_delay",
-        ]
-        if self.source_url.lower().startswith("rtsp://"):
-            cmd.extend(["-rtsp_transport", "tcp"])
-        cmd.extend(["-i", self.source_url])
-        if not self.has_audio and self.inject_silent_audio:
-            cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"])
-
-        if self.transcode_h264:
-            cmd.extend(
-                [
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "ultrafast",
-                    "-tune",
-                    "zerolatency",
-                    "-profile:v",
-                    "main",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-g",
-                    "25",
-                    "-keyint_min",
-                    "25",
-                    "-sc_threshold",
-                    "0",
-                    "-vf",
-                    f"scale=-2:'min({self.max_height},ih)'",
-                    "-b:v",
-                    self.target_bitrate,
-                    "-maxrate",
-                    self.target_bitrate,
-                    "-bufsize",
-                    self.target_bitrate,
-                ]
-            )
-        else:
-            cmd.extend(["-c:v", "copy"])
-
-        if not self.has_audio and self.inject_silent_audio:
-            cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "64k", "-shortest"])
-        elif not self.has_audio:
-            cmd.append("-an")
-        elif self.transcode_aac:
-            cmd.extend(["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "64k"])
-        else:
-            cmd.extend(["-c:a", "copy"])
-
-        cmd.extend(["-f", "mpegts", "-mpegts_flags", "resend_headers", "pipe:1"])
+        cmd = _build_av_ffmpeg_cmd(
+            ffmpeg_path=self.ffmpeg_path,
+            source_url=self.source_url,
+            transcode_h264=self.transcode_h264,
+            transcode_aac=self.transcode_aac,
+            max_height=self.max_height,
+            target_bitrate=self.target_bitrate,
+            segment_time=int(self.segment_time),
+            has_audio=self.has_audio,
+            inject_silent_audio=self.inject_silent_audio,
+        )
+        cmd.extend(
+            [
+                "-muxdelay",
+                "0",
+                "-muxpreload",
+                "0",
+                "-f",
+                "mpegts",
+                "-mpegts_flags",
+                "resend_headers",
+                "pipe:1",
+            ]
+        )
         return cmd
 
     async def start(self) -> None:
